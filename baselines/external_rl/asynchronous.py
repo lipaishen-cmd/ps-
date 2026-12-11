@@ -28,7 +28,8 @@ def local_gradient(state,config,path,seed,max_events):
     loss=trainer.actor_loss()
     if loss is None: gradients=[None for p in trainer.model.parameters()]
     else:
-        trainer.optimizer.zero_grad(); loss.backward()
+        trainer.optimizer.zero_grad()
+        loss.backward()
         gradients=[None if p.grad is None else p.grad.detach().cpu().numpy().copy() for p in trainer.model.parameters()]
         result['loss']=float(loss.detach())
     trainer.manager_buffer.reset(); trainer.worker_buffer.reset()

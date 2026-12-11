@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import os
 import sys
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
@@ -68,16 +67,9 @@ def create_empty_solution(pool_type: str) -> Solution:
     )
 
 
-def clone_solution(solution: Solution) -> Solution:
-    """
-    深拷贝解对象（创建完全隔离的独立内存副本，规范 9.14 节）。
-    """
-    return copy.deepcopy(solution)
-
-
 def normalize_solution(solution: Solution) -> None:
     """
-    双向规范化映射 Φ（规范 8.4 节）：
+    双向规范化映射 Φ：
       1. 确保机器队列字典按机器编号升序排布；
       2. 重新同步解内的 active_batches 索引映射；
       3. 确保批次内部引用的 machine_id 与其所在队列一致。
@@ -136,15 +128,15 @@ def validate_solution(
         # A5-1: 检查机器与解所属资源池是否一致
         if machine.pool_type != pool_type:
             errors.append(
-                f"TC-10 FAIL: 机器 {mid}（池={machine.pool_type}）出现在 {pool_type} 解中！"
+                f"机器 {mid}（池={machine.pool_type}）出现在 {pool_type} 解中！"
             )
 
         prev_finish = 0.0
         for b_idx, b in enumerate(queue.batches):
-            # A4: u_id 唯一性断言（TC-06）
+            # u_id 唯一性断言
             if b.u_id in seen_uids:
                 errors.append(
-                    f"TC-06 FAIL: 批次编号 u_id={b.u_id} 在解中重复出现！机器={mid}, 索引={b_idx}"
+                    f"批次编号 u_id={b.u_id} 在解中重复出现！机器={mid}, 索引={b_idx}"
                 )
             seen_uids.add(b.u_id)
 
@@ -156,18 +148,18 @@ def validate_solution(
                 )
                 continue
 
-            # A2: 机器资格合法性断言（TC-04）与 machine_id 一致性
+            # 机器资格合法性断言与 machine_id 一致性
             if b.machine_id != mid:
                 errors.append(
                     f"队列归属冲突: 批次 u_id={b.u_id} 在机器 {mid} 队列中，但 batch.machine_id={b.machine_id!r}。"
                 )
             if mid not in order.eligible_machines:
                 errors.append(
-                    f"TC-04 FAIL: 批次 u_id={b.u_id} (订单={b.order_id}) 被指派到不合格机器 {mid}！"
+                    f"批次 u_id={b.u_id} (订单={b.order_id}) 被指派到不合格机器 {mid}！"
                     f"合格机器为 {order.eligible_machines}"
                 )
 
-            # A3: 主轴容量与整数性合法性断言（TC-05），须在需求累加前检查类型
+            # 主轴容量与整数性合法性断言，须在需求累加前检查类型
             if isinstance(b.stack_count, bool) or not isinstance(b.stack_count, int) or b.stack_count <= 0:
                 errors.append(
                     f"批次 u_id={b.u_id} 的叠板单元数 stack_count={b.stack_count} 必须为正整数 (类型={type(b.stack_count).__name__})"
@@ -176,7 +168,7 @@ def validate_solution(
                 order_stack_sum[b.order_id] += b.stack_count
                 if b.stack_count > machine.spindles:
                     errors.append(
-                        f"TC-05 FAIL: 批次 u_id={b.u_id} (订单={b.order_id}) 叠板数 {b.stack_count} "
+                        f"批次 u_id={b.u_id} (订单={b.order_id}) 叠板数 {b.stack_count} "
                         f"超过机器 {mid} 的物理主轴数 {machine.spindles}！"
                     )
 
@@ -203,7 +195,7 @@ def validate_solution(
                     errors.append(
                         f"时序异常: 批次 u_id={b.u_id} 完工时间小于开工时间"
                     )
-                # 独立逐批校验工时模型 p_im 与换型开工递推 (式 6, 7, 16)
+                # 独立逐批校验工时模型 p_im 与换型开工递推
                 if verify_time_recurrence and order is not None:
                     p_expected = processing_time(order=order, machine=machine)
                     # 校验已解码批次的加工时间与工时模型计算结果一致
@@ -224,7 +216,7 @@ def validate_solution(
                         curr_order_id=b.order_id,
                         is_first_batch=(b_idx == 0),
                     )
-                    # 闭合式 (16) 递推验证：仅针对非冻结批次；与 decoder.py 一致，auto-freeze 须满足 prev_finish <= t_e
+                    # 最早开工递推验证：仅针对非冻结批次；与 decoder.py 一致，auto-freeze 须满足 prev_finish <= t_e
                     is_frozen = (
                         (frozen_set is not None and b.u_id in frozen_set)
                         or (
@@ -253,18 +245,18 @@ def validate_solution(
                         expected_start = earliest_ready + s_expected
                         if abs(b.start_time - expected_start) > 1e-4:
                             errors.append(
-                                f"换型与开工递推偏差 (式 16): 机器 {mid} 批次 u_id={b.u_id} "
+                                f"换型与开工递推偏差: 机器 {mid} 批次 u_id={b.u_id} "
                                 f"开工时间 {b.start_time:.4f} != max(prev={prev_finish:.4f}, event={float(event_time):.4f}, rel={rel:.4f}) + 换型 {s_expected:.4f} = {expected_start:.4f}"
                             )
                 prev_finish = b.finish_time
 
-    # A1: 订单需求精确守恒断言（TC-03）
+    # 订单需求精确守恒断言
     for oid, order in orders_dict.items():
         actual_sum = order_stack_sum.get(oid, 0)
         expected_sum = order.W
         if actual_sum != expected_sum:
             errors.append(
-                f"TC-03 FAIL: 订单 '{oid}' 需求守恒不成立！"
+                f"订单 '{oid}' 需求守恒不成立！"
                 f"实际批次叠板单元之和={actual_sum}, 理论需求 W_i={expected_sum} (差值={actual_sum - expected_sum})"
             )
 

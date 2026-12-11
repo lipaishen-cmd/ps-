@@ -1,7 +1,5 @@
 """Generate L4 T-ID & T-F cell payloads from held-out TEST workshop lots and validate."""
 from __future__ import annotations
-
-import argparse
 import csv
 import hashlib
 import json
@@ -13,7 +11,7 @@ import sys
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import openpyxl
 from openpyxl.utils import get_column_letter

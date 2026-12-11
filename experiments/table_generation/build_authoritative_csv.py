@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
-import os
 import statistics
 import sys
 from collections import defaultdict
@@ -25,11 +23,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 THIS_DIR = Path(__file__).resolve().parent
+for directory in (THIS_DIR, ROOT):
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
+
+from common.io_utils import sha256_file as _sha256, write_csv_rows as _write_csv
+from common.paths import ensure_project_paths
+
+ensure_project_paths()
 for directory in (
-    THIS_DIR,
-    ROOT,
-    ROOT / "agent",
-    ROOT / "environment",
     ROOT / "baselines",
     ROOT / "experiments" / "ablations",
     ROOT / "experiments" / "ablations" / "single_actor",
@@ -51,10 +53,6 @@ _GROUP_UNFORECAST_MAP = {
     "G2_MEDIUM_MIXED_LOAD": 0.20,
     "G3_LARGE_HIGH_LOAD": 0.35,
 }
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _load_scenario_metadata_records(include_l4: bool) -> List[Dict[str, Any]]:
@@ -204,19 +202,6 @@ def extract_val_curve_csv(
                     })
     _write_csv(out_path, rows)
     return rows
-
-
-def _write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
-    if not rows:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(dict.fromkeys(k for r in rows for k in r.keys()))
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    os.replace(tmp, path)
 
 
 def build_authoritative_artifacts(

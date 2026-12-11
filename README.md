@@ -6,8 +6,8 @@
 
 ```text
 ├── agent/            # 异构图构建、HGNN 编码器、双 Actor 策略、Critic、经验池与 HPPO 训练器
-├── baselines/        # 调度规则、事件级迭代贪婪（IG）与外部 RL 基线（AM-A2C / ET-DQN / IDDQN / Transformer-A3C）
-├── common/           # 公共路径、I/O、哈希校验与 RNG 工具
+├── baselines/        # 事件级迭代贪婪（IG）、外部 RL 基线（AM-A2C / ET-DQN / IDDQN / Transformer-A3C）与统一评估器
+├── common/           # 公共路径、原子 I/O、SHA-256 校验、统计校正与 RNG 工具
 ├── configs/          # 实验协议、随机种子、IG 与出表配置文件
 ├── data/             # 动态场景数据集、资格策略与场景生成器
 ├── environment/      # PCB 钻孔物理工时模型、数据校验、解生命周期与统一解码器

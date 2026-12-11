@@ -6,7 +6,7 @@ import math
 import os
 import random
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT_DIR = os.path.abspath(os.path.join(_THIS_DIR, ".."))
@@ -171,7 +171,7 @@ class ProgressiveCurriculumSampler:
         self.rng = random.Random(seed)
 
     def set_counts(self, counts: List[int]):
-        """从历史断点恢复已采样的轮数统计"""
+        """从断点恢复各算例已采样轮数统计"""
         self.counts = list(counts[:self.n_total])
         if len(self.counts) < self.n_total:
             self.counts.extend([0] * (self.n_total - len(self.counts)))
@@ -199,8 +199,7 @@ class ProgressiveCurriculumSampler:
             stage_tag = f"顺序递增[算例{chosen_idx+1}/{self.n_total},第{local_ep}/{self.quotas[chosen_idx]}轮]"
             return self.train_files[chosen_idx], stage_tag
 
-        # 未提供规模键时采用均匀抽样；提供规模键后，
-        # B 政策在任意场景数下都必须按规模排名与配额执行。
+        # 按规模排名与配额执行课程采样。
         if mode == "uniform" or (self.n_total <= 4 and not self.scale_rank_keys):
             idx = self.rng.randint(0, self.n_total - 1)
             self.counts[idx] += 1
@@ -233,7 +232,6 @@ class ProgressiveCurriculumSampler:
             if current_ep > threshold + w_trans:
                 return target_prob
             u = (current_ep - (threshold - w_trans)) / (2.0 * w_trans)
-            import math
             return float(target_prob * (math.sin(0.5 * math.pi * u) ** 2))
 
         if ep < t1 - w_trans:

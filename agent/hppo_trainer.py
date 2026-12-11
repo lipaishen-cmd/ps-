@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-import random
 import sys
-import time
 from typing import Any, Dict, List, Optional, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,7 +18,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-from torch_geometric.data import Batch as PyGBatch
 
 from data_models import Order
 from graph_builder import GRAPH_SCHEMA_VERSION, PCBGraphBuilder
@@ -51,7 +48,7 @@ from scope_selector import (
 FORMAL_DYNAMIC_PROTOCOL_VERSION = "V20261027_THREE_GROUP"
 FORMAL_DYNAMIC_SPLIT_LR = 3e-4
 FORMAL_DYNAMIC_PLACEMENT_LR = 1.5e-4
-# Backward-compatible name used by single-Actor ablation for its unchanged shared Actor learning rate.
+# Shared Actor learning rate alias used by single-Actor ablation.
 FORMAL_DYNAMIC_LR = FORMAL_DYNAMIC_SPLIT_LR
 FORMAL_DYNAMIC_REWARD_SCALE = 10.0
 FORMAL_DYNAMIC_C_ENT = 0.0015
@@ -235,7 +232,7 @@ class HPPOTrainer(BaseGraphPPOTrainer):
                 # DynamicTwoAgentRunner 已按 reward_scale 完成一次且仅一次归一化。
                 scaled_reward = float(decision.reward)
                 n_wr = len(decision.worker_records)
-                # Worker 前置单步微观奖励严格依据式 (31) 与参数规范 5.1 节：
+                # Worker 前置单步微观奖励：
                 # 使用每步临时放置后实时解码的局部增量 ΔC_m 与当前状态 makespan；
                 # 事件最后一步微观放置则在提交事务时额外叠加事件全局终局奖励 decision.reward (R_e^S)
                 for idx, record in enumerate(decision.worker_records):
@@ -381,45 +378,373 @@ class HPPOTrainer(BaseGraphPPOTrainer):
             torch.cat(batch_rows, dim=0),
         )
 
+    def _run_manager_epoch(
+        self,
+        n_m: int,
+        m_batch_size: int,
+        m_actions: torch.Tensor,
+        old_log_probs_m: torch.Tensor,
+        m_advs: torch.Tensor,
+        enc_grad_accum: List[torch.Tensor],
+        epoch: int,
+    ) -> Tuple[Dict[str, Any], bool, bool]:
+        """Run one Manager (Split) mini-batch epoch and accumulate shared encoder gradients."""
+        loss_m_policy_sum = 0.0
+        loss_m_ent_sum = 0.0
+        processed_m = 0
+        m_ratios: List[float] = []
+        m_clipped_flags: List[float] = []
+        m_approx_kls: List[float] = []
+        m_entropy_coeffs: List[float] = []
+        grad_norms_actor: List[float] = []
+        early_stopped = False
+        first_abort_kl: Optional[float] = None
+        has_enc_grad = False
+
+        m_perm = torch.randperm(n_m)
+        for start_idx in range(0, n_m, m_batch_size):
+            batch_idxes = m_perm[start_idx : start_idx + m_batch_size]
+            mb_size = len(batch_idxes)
+            loss_mb_policy = torch.tensor(0.0, device=self.device)
+            loss_mb_ent = torch.tensor(0.0, device=self.device)
+            m_norm_ents: List[float] = []
+            mb_ratios: List[float] = []
+            mb_clipped_flags: List[float] = []
+            mb_approx_kls: List[float] = []
+
+            idx_list = [int(i_idx.item()) for i_idx in batch_idxes]
+            mb_graphs = []
+            for i in idx_list:
+                graph_m = self.manager_buffer.graph_list[i] if (hasattr(self.manager_buffer, "graph_list") and i < len(self.manager_buffer.graph_list)) else None
+                if graph_m is None:
+                    raise RuntimeError("Formal Split transition is missing its source graph.")
+                mb_graphs.append(graph_m)
+            batched_m, emb_m_out, g_m_out = self._encode_graph_batch(mb_graphs)
+            if batched_m is not None:
+                m_order_ptr = batched_m["order"].ptr.tolist()
+                m_tpl_ptr = batched_m["template"].ptr.tolist()
+
+            for local_k, i in enumerate(idx_list):
+                f_idx = self.manager_buffer.frontier_idx_list[i]
+                if batched_m is not None:
+                    g_i = g_m_out[local_k : local_k + 1]
+                    abs_f = m_order_ptr[local_k] + f_idx
+                    ho_i = emb_m_out["order"][abs_f : abs_f + 1]
+                    ht_i = emb_m_out["template"][m_tpl_ptr[local_k] : m_tpl_ptr[local_k + 1]]
+                else:
+                    emb_m, g_i = emb_m_out[local_k]
+                    ho_i = emb_m["order"][f_idx: f_idx + 1]
+                    ht_i = emb_m["template"]
+
+                templates = self.manager_buffer.templates_list[i]
+                mask = self.manager_buffer.mask_list[i]
+                order_W = self.manager_buffer.order_W_list[i]
+
+                dist_m, _ = self.manager_policy(
+                    g_i, ho_i, ht_i, templates, mask, order_W
+                )
+                new_lp = dist_m.log_prob(m_actions[i])
+                entropy = dist_m.entropy()
+                sample_loss, r_val, is_clip, approx_kl = self._ppo_surrogate_step(
+                    new_lp, old_log_probs_m[i], m_advs[i], self.clip_eps, "Split"
+                )
+                loss_mb_policy = loss_mb_policy + sample_loss
+                loss_mb_ent = loss_mb_ent + (-entropy)
+
+                with torch.no_grad():
+                    n_valid_m = sum(1 for t in templates if mask.get(t, 0) == 1)
+                    if n_valid_m >= 2:
+                        m_norm_ents.append(float(entropy.detach().item()) / math.log(n_valid_m))
+                    mb_ratios.append(r_val)
+                    mb_clipped_flags.append(is_clip)
+                    mb_approx_kls.append(approx_kl)
+
+            loss_mb_policy = loss_mb_policy / mb_size
+            loss_mb_ent = loss_mb_ent / mb_size
+            mean_m_norm_ent = (sum(m_norm_ents) / len(m_norm_ents)) if m_norm_ents else None
+            adaptive_m_c_ent = compute_adaptive_entropy_coeff(
+                self.c_ent,
+                mean_m_norm_ent,
+                SPLIT_NORM_ENTROPY_TARGET,
+            )
+            loss_mb_actor = loss_mb_policy + adaptive_m_c_ent * loss_mb_ent
+
+            if mb_approx_kls:
+                recent_batch_m_kl = float(sum(mb_approx_kls) / len(mb_approx_kls))
+                if recent_batch_m_kl > self.max_kl:
+                    early_stopped = True
+                    if epoch == 0 and processed_m == 0:
+                        first_abort_kl = recent_batch_m_kl
+                    break
+
+            if loss_mb_actor.requires_grad:
+                self.optimizer_split.zero_grad()
+                self.optimizer_encoder.zero_grad()
+                loss_mb_actor.backward()
+                norm_a = nn.utils.clip_grad_norm_(self.actor_params_split, self.max_grad_norm)
+                norm_val = float(norm_a.item() if hasattr(norm_a, "item") else norm_a)
+                grad_norms_actor.append(norm_val)
+                all_finite = torch.isfinite(torch.as_tensor(norm_a)) and all(
+                    torch.isfinite(p.grad).all()
+                    for p in self.encoder_params
+                    if p.grad is not None
+                )
+                if all_finite:
+                    self.optimizer_split.step()
+                    weight = float(mb_size) / float(n_m)
+                    for acc, p in zip(enc_grad_accum, self.encoder_params):
+                        if p.grad is not None:
+                            acc.add_(p.grad.detach(), alpha=weight)
+                            has_enc_grad = True
+                self.optimizer_split.zero_grad()
+                self.optimizer_encoder.zero_grad()
+
+            m_ratios.extend(mb_ratios)
+            m_clipped_flags.extend(mb_clipped_flags)
+            m_approx_kls.extend(mb_approx_kls)
+            m_entropy_coeffs.append(float(adaptive_m_c_ent))
+            loss_m_policy_sum += loss_mb_policy.item() * mb_size
+            loss_m_ent_sum += loss_mb_ent.item() * mb_size
+            processed_m += mb_size
+
+        return (
+            {
+                "policy_sum": loss_m_policy_sum,
+                "ent_sum": loss_m_ent_sum,
+                "processed": processed_m,
+                "ratios": m_ratios,
+                "clipped": m_clipped_flags,
+                "kls": m_approx_kls,
+                "ent_coeffs": m_entropy_coeffs,
+                "grad_norms": grad_norms_actor,
+                "first_abort_kl": first_abort_kl,
+            },
+            early_stopped,
+            has_enc_grad,
+        )
+
+    def _run_worker_epoch(
+        self,
+        n_m: int,
+        n_w: int,
+        w_batch_size: int,
+        w_actions: torch.Tensor,
+        old_log_probs_w: torch.Tensor,
+        w_advs: torch.Tensor,
+        enc_grad_accum: List[torch.Tensor],
+        epoch: int,
+    ) -> Tuple[Dict[str, Any], bool, bool]:
+        """Run one Worker (Placement) mini-batch epoch and accumulate shared encoder gradients."""
+        loss_w_policy_sum = 0.0
+        loss_w_ent_sum = 0.0
+        processed_w = 0
+        w_ratios: List[float] = []
+        w_clipped_flags: List[float] = []
+        w_approx_kls: List[float] = []
+        w_entropy_coeffs: List[float] = []
+        grad_norms_actor: List[float] = []
+        early_stopped = False
+        first_abort_kl: Optional[float] = None
+        has_enc_grad = False
+
+        w_perm = torch.randperm(n_w)
+        worker_enc_scale = max(
+            0.1,
+            min(1.0, (self.worker_lr / max(self.lr, 1e-12)) * math.sqrt(max(1, n_m) / max(1, n_w))),
+        )
+        for start_idx in range(0, n_w, w_batch_size):
+            batch_idxes = w_perm[start_idx : start_idx + w_batch_size]
+            wb_size = len(batch_idxes)
+            loss_wb_policy = torch.tensor(0.0, device=self.device)
+            loss_wb_ent = torch.tensor(0.0, device=self.device)
+            w_norm_ents: List[float] = []
+            wb_ratios: List[float] = []
+            wb_clipped_flags: List[float] = []
+            wb_approx_kls: List[float] = []
+
+            idx_list = [int(i_idx.item()) for i_idx in batch_idxes]
+            wb_graphs = []
+            for i in idx_list:
+                graph_w = self.worker_buffer.graph_list[i] if (hasattr(self.worker_buffer, "graph_list") and i < len(self.worker_buffer.graph_list)) else None
+                if graph_w is None:
+                    raise RuntimeError("Formal Placement transition is missing its source graph.")
+                wb_graphs.append(graph_w)
+            batched_w, emb_w_out, _ = self._encode_graph_batch(wb_graphs)
+            if batched_w is not None:
+                w_sub_ptr = batched_w["subbatch"].ptr.tolist()
+                w_slot_ptr = batched_w["slot"].ptr.tolist()
+
+            for local_k, i in enumerate(idx_list):
+                s_idx = self.worker_buffer.sub_idx_list[i]
+                if batched_w is not None:
+                    abs_s = w_sub_ptr[local_k] + s_idx
+                    hb_i = emb_w_out["subbatch"][abs_s : abs_s + 1]
+                    hs_i = emb_w_out["slot"][w_slot_ptr[local_k] : w_slot_ptr[local_k + 1]]
+                else:
+                    emb_w, _ = emb_w_out[local_k]
+                    hb_i = emb_w["subbatch"][s_idx: s_idx + 1]
+                    hs_i = emb_w["slot"]
+
+                slot_keys = self.worker_buffer.slot_keys_list[i]
+                valid_slots = self.worker_buffer.valid_slots_list[i]
+                w_oid = (
+                    self.worker_buffer.order_id_list[i]
+                    if hasattr(self.worker_buffer, "order_id_list") and i < len(self.worker_buffer.order_id_list)
+                    else None
+                )
+
+                dist_w, _ = self.worker_policy(hb_i, hs_i, slot_keys, valid_slots, order_id=w_oid)
+                new_lp = dist_w.log_prob(w_actions[i])
+                entropy = dist_w.entropy()
+                sample_loss, r_val, is_clip, approx_kl = self._ppo_surrogate_step(
+                    new_lp, old_log_probs_w[i], w_advs[i], self.clip_eps, "Placement"
+                )
+                loss_wb_policy = loss_wb_policy + sample_loss
+                loss_wb_ent = loss_wb_ent + (-entropy)
+
+                with torch.no_grad():
+                    n_valid_w = len(valid_slots)
+                    if n_valid_w >= 2:
+                        w_norm_ents.append(float(entropy.detach().item()) / math.log(n_valid_w))
+                    wb_ratios.append(r_val)
+                    wb_clipped_flags.append(is_clip)
+                    wb_approx_kls.append(approx_kl)
+
+            loss_wb_policy = loss_wb_policy / wb_size
+            loss_wb_ent = loss_wb_ent / wb_size
+            mean_w_norm_ent = (sum(w_norm_ents) / len(w_norm_ents)) if w_norm_ents else None
+            adaptive_c_ent = compute_adaptive_entropy_coeff(
+                self.c_ent,
+                mean_w_norm_ent,
+                PLACEMENT_NORM_ENTROPY_TARGET,
+            )
+            loss_wb_actor = loss_wb_policy + adaptive_c_ent * loss_wb_ent
+
+            if wb_approx_kls:
+                recent_batch_w_kl = float(sum(wb_approx_kls) / len(wb_approx_kls))
+                if recent_batch_w_kl > self.max_kl:
+                    early_stopped = True
+                    if epoch == 0 and processed_w == 0:
+                        first_abort_kl = recent_batch_w_kl
+                    break
+
+            if loss_wb_actor.requires_grad:
+                self.optimizer_placement.zero_grad()
+                self.optimizer_encoder.zero_grad()
+                loss_wb_actor.backward()
+                norm_a = nn.utils.clip_grad_norm_(self.actor_params_placement, self.max_grad_norm)
+                norm_val = float(norm_a.item() if hasattr(norm_a, "item") else norm_a)
+                grad_norms_actor.append(norm_val)
+                all_finite = torch.isfinite(torch.as_tensor(norm_a)) and all(
+                    torch.isfinite(p.grad).all()
+                    for p in self.encoder_params
+                    if p.grad is not None
+                )
+                if all_finite:
+                    self.optimizer_placement.step()
+                    weight = worker_enc_scale * (float(wb_size) / float(n_w))
+                    for acc, p in zip(enc_grad_accum, self.encoder_params):
+                        if p.grad is not None:
+                            acc.add_(p.grad.detach(), alpha=weight)
+                            has_enc_grad = True
+                self.optimizer_placement.zero_grad()
+                self.optimizer_encoder.zero_grad()
+
+            w_ratios.extend(wb_ratios)
+            w_clipped_flags.extend(wb_clipped_flags)
+            w_approx_kls.extend(wb_approx_kls)
+            w_entropy_coeffs.append(float(adaptive_c_ent))
+            loss_w_policy_sum += loss_wb_policy.item() * wb_size
+            loss_w_ent_sum += loss_wb_ent.item() * wb_size
+            processed_w += wb_size
+
+        return (
+            {
+                "policy_sum": loss_w_policy_sum,
+                "ent_sum": loss_w_ent_sum,
+                "processed": processed_w,
+                "ratios": w_ratios,
+                "clipped": w_clipped_flags,
+                "kls": w_approx_kls,
+                "ent_coeffs": w_entropy_coeffs,
+                "grad_norms": grad_norms_actor,
+                "first_abort_kl": first_abort_kl,
+            },
+            early_stopped,
+            has_enc_grad,
+        )
+
+    def _step_shared_encoder(self, enc_grad_accum: List[torch.Tensor]) -> None:
+        """Apply accumulated shared HGNN encoder gradients in one balanced step."""
+        self.optimizer_encoder.zero_grad()
+        for p, acc in zip(self.encoder_params, enc_grad_accum):
+            p.grad = acc
+        self._step_clipped_optimizer(self.optimizer_encoder, self.encoder_params, self.max_grad_norm)
+
+    def _run_critic_epoch(
+        self,
+        n_m: int,
+        n_w: int,
+        m_rets: Optional[torch.Tensor],
+        w_rets: Optional[torch.Tensor],
+        prev_m_val: float,
+        prev_w_val: float,
+    ) -> Tuple[float, float, Optional[float]]:
+        """Run one merged Critic update over Manager and Worker transitions."""
+        loss_m_val_epoch = prev_m_val
+        loss_w_val_epoch = prev_w_val
+        loss_val_terms: List[torch.Tensor] = []
+        if n_m > 0 and m_rets is not None:
+            g_m_current, ho_m_current = self._current_manager_critic_inputs()
+            new_val_m = self.manager_critic(g_m_current.detach(), ho_m_current.detach()).squeeze(-1)
+            loss_m_val = F.smooth_l1_loss(new_val_m, m_rets, beta=1.0)
+            loss_m_val_epoch = float(loss_m_val.item())
+            loss_val_terms.append(loss_m_val)
+        if n_w > 0 and w_rets is not None:
+            g_w_current, ho_w_current, hb_w_current = self._current_worker_critic_inputs()
+            new_val_w = self.shared_critic(
+                g_w_current.detach(), ho_w_current.detach(), hb_w_current.detach()
+            ).squeeze(-1)
+            loss_w_val = F.smooth_l1_loss(new_val_w, w_rets, beta=1.0)
+            loss_w_val_epoch = float(loss_w_val.item())
+            loss_val_terms.append(loss_w_val)
+
+        grad_norm_critic: Optional[float] = None
+        if loss_val_terms:
+            total_val_loss = sum(loss_val_terms[1:], loss_val_terms[0])
+            if total_val_loss.requires_grad:
+                self.optimizer_critic.zero_grad()
+                (self.c_val * total_val_loss).backward()
+                grad_norm_critic, _ = self._step_clipped_optimizer(
+                    self.optimizer_critic, self.critic_params, self.max_grad_norm
+                )
+        return loss_m_val_epoch, loss_w_val_epoch, grad_norm_critic
+
     def update_policies(self) -> Dict[str, float]:
-        """
-        执行双尺度 HPPO 参数联合梯度更新。
-        特性：
-          1. 端到端可微异构图神经网络反传 (End-to-End HGNN Backprop)：
-             在策略前向时通过图拓扑实时前向重计算，打通 Policy 梯度至 self.hgnn 的参数张量，
-             使策略损失梯度能够更新 HGNN 参数；
-          2. 两个 Actor 与共享模块完全分离更新：SplitPolicy、PlacementPolicy、共享 HGNN 编码器
-             和共享 Critic 分别拥有独立 Adam；两类策略损失各自更新对应 Actor 与共享编码器，
-             Critic 输入显式使用 .detach()，价值损失不更新两个 Actor 或 HGNN；
-          3. 标准多 Epoch PPO 迭代与探针级诊断指标。
-        """
+        """执行双尺度 HPPO 参数联合梯度更新。"""
         n_m = len(self.manager_buffer)
         n_w = len(self.worker_buffer)
         if n_m == 0 and n_w == 0:
             return {}
 
-        # 1. 预处理：优势函数标准化与张量准备
+        m_advs = m_rets = m_actions = old_log_probs_m = None
         if n_m > 0:
             self.manager_buffer.compute_returns_and_advantages(last_val=0.0)
-            m_advs = torch.tensor(self.manager_buffer.advantages, dtype=torch.float32, device=self.device)
-            m_rets = torch.tensor(self.manager_buffer.returns, dtype=torch.float32, device=self.device)
-            if len(m_advs) > 1:
-                m_advs = (m_advs - m_advs.mean()) / (m_advs.std() + 1e-8)
-
+            m_advs, m_rets = self._prepare_gae_tensors(
+                self.manager_buffer.advantages, self.manager_buffer.returns, self.device
+            )
             m_actions = torch.tensor(self.manager_buffer.actions, dtype=torch.long, device=self.device)
             old_log_probs_m = torch.stack([lp.to(self.device) for lp in self.manager_buffer.log_probs])
 
+        w_advs = w_rets = w_actions = old_log_probs_w = None
         if n_w > 0:
             self.worker_buffer.compute_returns_and_advantages(last_val=0.0)
-            w_advs = torch.tensor(self.worker_buffer.advantages, dtype=torch.float32, device=self.device)
-            w_rets = torch.tensor(self.worker_buffer.returns, dtype=torch.float32, device=self.device)
-            if len(w_advs) > 1:
-                w_advs = (w_advs - w_advs.mean()) / (w_advs.std() + 1e-8)
-
+            w_advs, w_rets = self._prepare_gae_tensors(
+                self.worker_buffer.advantages, self.worker_buffer.returns, self.device
+            )
             w_actions = torch.tensor(self.worker_buffer.actions, dtype=torch.long, device=self.device)
             old_log_probs_w = torch.stack([lp.to(self.device) for lp in self.worker_buffer.log_probs])
 
-        # 2. 多 Epoch Mini-Batch PPO 更新循环
         last_metrics: Dict[str, float] = {
             "total_loss": 0.0,
             "m_policy_loss": 0.0,
@@ -453,346 +778,65 @@ class HPPOTrainer(BaseGraphPPOTrainer):
         for epoch in range(self.ppo_epochs):
             if m_early_stopped and w_early_stopped:
                 break
-            loss_m_policy_sum = 0.0
-            loss_m_ent_sum = 0.0
-            processed_m = 0
-            loss_m_val_epoch = last_metrics["m_val_loss"]
-            m_ratios: List[float] = []
-            m_clipped_flags: List[float] = []
-            m_approx_kls: List[float] = []
-            m_entropy_coeffs: List[float] = []
+            enc_grad_accum = [torch.zeros_like(p.data) for p in self.encoder_params]
+            has_enc_grad = False
             grad_norms_actor: List[float] = []
             grad_norms_critic: List[float] = []
 
-            loss_w_policy_sum = 0.0
-            loss_w_ent_sum = 0.0
-            processed_w = 0
-            loss_w_val_epoch = last_metrics["w_val_loss"]
-            w_ratios: List[float] = []
-            w_clipped_flags: List[float] = []
-            w_approx_kls: List[float] = []
-            w_entropy_coeffs: List[float] = []
-
-            # 在同一 Epoch 内累积共享 HGNN 编码器的双分支梯度，
-            # 确保 Worker 在 Epoch-0 评估时看到未漂移的同策略编码器，并避免双 Actor 交替写入动量偏差。
-            enc_grad_accum = [torch.zeros_like(p.data) for p in self.encoder_params]
-            has_enc_grad = False
-
-            # --- (A) 宏观 Manager Mini-Batch SGD 更新 ---
+            m_stats: Dict[str, Any] = {"processed": 0}
             if n_m > 0 and not m_early_stopped:
-                m_perm = torch.randperm(n_m)
-                for start_idx in range(0, n_m, m_batch_size):
-                    batch_idxes = m_perm[start_idx : start_idx + m_batch_size]
-                    mb_size = len(batch_idxes)
-                    loss_mb_policy = torch.tensor(0.0, device=self.device)
-                    loss_mb_ent = torch.tensor(0.0, device=self.device)
-                    m_norm_ents: List[float] = []
-                    mb_ratios: List[float] = []
-                    mb_clipped_flags: List[float] = []
-                    mb_approx_kls: List[float] = []
-
-                    idx_list = [int(i_idx.item()) for i_idx in batch_idxes]
-                    mb_graphs = []
-                    for i in idx_list:
-                        graph_m = self.manager_buffer.graph_list[i] if (hasattr(self.manager_buffer, "graph_list") and i < len(self.manager_buffer.graph_list)) else None
-                        if graph_m is None:
-                            raise RuntimeError("Formal Split transition is missing its source graph.")
-                        mb_graphs.append(graph_m)
-                    batched_m, emb_m_out, g_m_out = self._encode_graph_batch(mb_graphs)
-                    if batched_m is not None:
-                        m_order_ptr = batched_m["order"].ptr.tolist()
-                        m_tpl_ptr = batched_m["template"].ptr.tolist()
-
-                    for local_k, i in enumerate(idx_list):
-                        f_idx = self.manager_buffer.frontier_idx_list[i]
-                        if batched_m is not None:
-                            g_i = g_m_out[local_k : local_k + 1]
-                            abs_f = m_order_ptr[local_k] + f_idx
-                            ho_i = emb_m_out["order"][abs_f : abs_f + 1]
-                            ht_i = emb_m_out["template"][m_tpl_ptr[local_k] : m_tpl_ptr[local_k + 1]]
-                        else:
-                            emb_m, g_i = emb_m_out[local_k]
-                            ho_i = emb_m["order"][f_idx: f_idx + 1]
-                            ht_i = emb_m["template"]
-
-                        templates = self.manager_buffer.templates_list[i]
-                        mask = self.manager_buffer.mask_list[i]
-                        order_W = self.manager_buffer.order_W_list[i]
-                        act_idx = m_actions[i]
-                        old_lp = old_log_probs_m[i]
-
-                        dist_m, _ = self.manager_policy(
-                            g_i, ho_i, ht_i, templates, mask, order_W
-                        )
-                        new_lp = dist_m.log_prob(act_idx)
-                        entropy = dist_m.entropy()
-
-                        ratio = torch.exp(new_lp - old_lp)
-                        if not torch.isfinite(ratio):
-                            raise FloatingPointError("Non-finite Split PPO probability ratio.")
-                        surr1 = ratio * m_advs[i]
-                        surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * m_advs[i]
-
-                        loss_mb_policy = loss_mb_policy + (-torch.min(surr1, surr2))
-                        loss_mb_ent = loss_mb_ent + (-entropy)
-
-                        with torch.no_grad():
-                            n_valid_m = sum(1 for t in templates if mask.get(t, 0) == 1)
-                            if n_valid_m >= 2:
-                                m_norm_ents.append(float(entropy.detach().item()) / math.log(n_valid_m))
-                            r_val = ratio.item()
-                            mb_ratios.append(r_val)
-                            is_clip = float(r_val < (1.0 - self.clip_eps) or r_val > (1.0 + self.clip_eps))
-                            mb_clipped_flags.append(is_clip)
-                            log_ratio = (old_lp - new_lp).item()
-                            mb_approx_kls.append(0.5 * (log_ratio ** 2))
-
-                    loss_mb_policy = loss_mb_policy / mb_size
-                    loss_mb_ent = loss_mb_ent / mb_size
-                    # 按候选动作数 K 归一化后的温和熵下限保护 (仅统计 K>=2 决策)
-                    mean_m_norm_ent = (sum(m_norm_ents) / len(m_norm_ents)) if m_norm_ents else None
-                    adaptive_m_c_ent = compute_adaptive_entropy_coeff(
-                        self.c_ent,
-                        mean_m_norm_ent,
-                        SPLIT_NORM_ENTROPY_TARGET,
-                    )
-                    loss_mb_actor = loss_mb_policy + adaptive_m_c_ent * loss_mb_ent
-
-                    # 批次内 Manager KL 散度实时检测与信任域熔断保护（先判定再更新权重与累积指标）
-                    if mb_approx_kls:
-                        recent_batch_m_kl = float(sum(mb_approx_kls) / len(mb_approx_kls))
-                        if recent_batch_m_kl > self.max_kl:
-                            m_early_stopped = True
-                            if epoch == 0 and processed_m == 0:
-                                last_metrics["m_approx_kl"] = recent_batch_m_kl
-                            break
-
-                    # 触发 Mini-Batch 优化步进（Policy 独立裁剪更新，Encoder 梯度按样本权重累积后统一裁剪）
-                    if loss_mb_actor.requires_grad:
-                        self.optimizer_split.zero_grad()
-                        self.optimizer_encoder.zero_grad()
-                        loss_mb_actor.backward()
-                        norm_a = nn.utils.clip_grad_norm_(
-                            self.actor_params_split,
-                            self.max_grad_norm,
-                        )
-                        norm_val = float(norm_a.item() if hasattr(norm_a, "item") else norm_a)
-                        grad_norms_actor.append(norm_val)
-                        all_finite = torch.isfinite(torch.as_tensor(norm_a)) and all(
-                            torch.isfinite(p.grad).all()
-                            for p in self.encoder_params
-                            if p.grad is not None
-                        )
-                        if all_finite:
-                            self.optimizer_split.step()
-                            weight = float(mb_size) / float(n_m)
-                            for acc, p in zip(enc_grad_accum, self.encoder_params):
-                                if p.grad is not None:
-                                    acc.add_(p.grad.detach(), alpha=weight)
-                                    has_enc_grad = True
-                        self.optimizer_split.zero_grad()
-                        self.optimizer_encoder.zero_grad()
-
-                    m_ratios.extend(mb_ratios)
-                    m_clipped_flags.extend(mb_clipped_flags)
-                    m_approx_kls.extend(mb_approx_kls)
-                    m_entropy_coeffs.append(float(adaptive_m_c_ent))
-                    loss_m_policy_sum += loss_mb_policy.item() * mb_size
-                    loss_m_ent_sum += loss_mb_ent.item() * mb_size
-                    processed_m += mb_size
-
-            # --- (B) 微观 Worker Mini-Batch SGD 更新 ---
-            if n_w > 0 and has_learnable_worker and not w_early_stopped:
-                w_perm = torch.randperm(n_w)
-                worker_enc_scale = max(
-                    0.1,
-                    min(1.0, (self.worker_lr / max(self.lr, 1e-12)) * math.sqrt(max(1, n_m) / max(1, n_w))),
+                assert m_actions is not None and old_log_probs_m is not None and m_advs is not None
+                m_stats, m_early_stopped, m_enc = self._run_manager_epoch(
+                    n_m, m_batch_size, m_actions, old_log_probs_m, m_advs, enc_grad_accum, epoch
                 )
-                for start_idx in range(0, n_w, w_batch_size):
-                    batch_idxes = w_perm[start_idx : start_idx + w_batch_size]
-                    wb_size = len(batch_idxes)
-                    loss_wb_policy = torch.tensor(0.0, device=self.device)
-                    loss_wb_ent = torch.tensor(0.0, device=self.device)
-                    w_norm_ents: List[float] = []
-                    wb_ratios: List[float] = []
-                    wb_clipped_flags: List[float] = []
-                    wb_approx_kls: List[float] = []
+                has_enc_grad = has_enc_grad or m_enc
+                grad_norms_actor.extend(m_stats["grad_norms"])
+                if m_stats["first_abort_kl"] is not None:
+                    last_metrics["m_approx_kl"] = m_stats["first_abort_kl"]
 
-                    idx_list = [int(i_idx.item()) for i_idx in batch_idxes]
-                    wb_graphs = []
-                    for i in idx_list:
-                        graph_w = self.worker_buffer.graph_list[i] if (hasattr(self.worker_buffer, "graph_list") and i < len(self.worker_buffer.graph_list)) else None
-                        if graph_w is None:
-                            raise RuntimeError("Formal Placement transition is missing its source graph.")
-                        wb_graphs.append(graph_w)
-                    batched_w, emb_w_out, _ = self._encode_graph_batch(wb_graphs)
-                    if batched_w is not None:
-                        w_sub_ptr = batched_w["subbatch"].ptr.tolist()
-                        w_slot_ptr = batched_w["slot"].ptr.tolist()
+            w_stats: Dict[str, Any] = {"processed": 0}
+            if n_w > 0 and has_learnable_worker and not w_early_stopped:
+                assert w_actions is not None and old_log_probs_w is not None and w_advs is not None
+                w_stats, w_early_stopped, w_enc = self._run_worker_epoch(
+                    n_m, n_w, w_batch_size, w_actions, old_log_probs_w, w_advs, enc_grad_accum, epoch
+                )
+                has_enc_grad = has_enc_grad or w_enc
+                grad_norms_actor.extend(w_stats["grad_norms"])
+                if w_stats["first_abort_kl"] is not None:
+                    last_metrics["w_approx_kl"] = w_stats["first_abort_kl"]
 
-                    for local_k, i in enumerate(idx_list):
-                        s_idx = self.worker_buffer.sub_idx_list[i]
-                        if batched_w is not None:
-                            abs_s = w_sub_ptr[local_k] + s_idx
-                            hb_i = emb_w_out["subbatch"][abs_s : abs_s + 1]
-                            hs_i = emb_w_out["slot"][w_slot_ptr[local_k] : w_slot_ptr[local_k + 1]]
-                        else:
-                            emb_w, _ = emb_w_out[local_k]
-                            hb_i = emb_w["subbatch"][s_idx: s_idx + 1]
-                            hs_i = emb_w["slot"]
-
-                        slot_keys = self.worker_buffer.slot_keys_list[i]
-                        valid_slots = self.worker_buffer.valid_slots_list[i]
-                        w_oid = (
-                            self.worker_buffer.order_id_list[i]
-                            if hasattr(self.worker_buffer, "order_id_list") and i < len(self.worker_buffer.order_id_list)
-                            else None
-                        )
-                        act_idx = w_actions[i]
-                        old_lp = old_log_probs_w[i]
-
-                        dist_w, _ = self.worker_policy(hb_i, hs_i, slot_keys, valid_slots, order_id=w_oid)
-                        new_lp = dist_w.log_prob(act_idx)
-                        entropy = dist_w.entropy()
-
-                        ratio = torch.exp(new_lp - old_lp)
-                        if not torch.isfinite(ratio):
-                            raise FloatingPointError("Non-finite Placement PPO probability ratio.")
-                        surr1 = ratio * w_advs[i]
-                        surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * w_advs[i]
-
-                        loss_wb_policy = loss_wb_policy + (-torch.min(surr1, surr2))
-                        loss_wb_ent = loss_wb_ent + (-entropy)
-
-                        with torch.no_grad():
-                            n_valid_w = len(valid_slots)
-                            if n_valid_w >= 2:
-                                w_norm_ents.append(float(entropy.detach().item()) / math.log(n_valid_w))
-                            r_val = ratio.item()
-                            wb_ratios.append(r_val)
-                            is_clip = float(r_val < (1.0 - self.clip_eps) or r_val > (1.0 + self.clip_eps))
-                            wb_clipped_flags.append(is_clip)
-                            log_ratio = (old_lp - new_lp).item()
-                            wb_approx_kls.append(0.5 * (log_ratio ** 2))
-
-                    loss_wb_policy = loss_wb_policy / wb_size
-                    loss_wb_ent = loss_wb_ent / wb_size
-                    # 按候选槽位数 K 归一化后的温和熵下限保护 (仅统计 K>=2 决策)
-                    mean_w_norm_ent = (sum(w_norm_ents) / len(w_norm_ents)) if w_norm_ents else None
-                    adaptive_c_ent = compute_adaptive_entropy_coeff(
-                        self.c_ent,
-                        mean_w_norm_ent,
-                        PLACEMENT_NORM_ENTROPY_TARGET,
-                    )
-                    loss_wb_actor = loss_wb_policy + adaptive_c_ent * loss_wb_ent
-
-                    # 批次内 Worker KL 散度实时检测与信任域熔断保护（先判定再更新权重与累积指标）
-                    if wb_approx_kls:
-                        recent_batch_w_kl = float(sum(wb_approx_kls) / len(wb_approx_kls))
-                        if recent_batch_w_kl > self.max_kl:
-                            w_early_stopped = True
-                            if epoch == 0 and processed_w == 0:
-                                last_metrics["w_approx_kl"] = recent_batch_w_kl
-                            break
-
-                    # 触发 Mini-Batch 优化步进
-                    if loss_wb_actor.requires_grad:
-                        self.optimizer_placement.zero_grad()
-                        self.optimizer_encoder.zero_grad()
-                        loss_wb_actor.backward()
-                        norm_a = nn.utils.clip_grad_norm_(
-                            self.actor_params_placement,
-                            self.max_grad_norm,
-                        )
-                        norm_val = float(norm_a.item() if hasattr(norm_a, "item") else norm_a)
-                        grad_norms_actor.append(norm_val)
-                        all_finite = torch.isfinite(torch.as_tensor(norm_a)) and all(
-                            torch.isfinite(p.grad).all()
-                            for p in self.encoder_params
-                            if p.grad is not None
-                        )
-                        if all_finite:
-                            self.optimizer_placement.step()
-                            weight = worker_enc_scale * (float(wb_size) / float(n_w))
-                            for acc, p in zip(enc_grad_accum, self.encoder_params):
-                                if p.grad is not None:
-                                    acc.add_(p.grad.detach(), alpha=weight)
-                                    has_enc_grad = True
-                        self.optimizer_placement.zero_grad()
-                        self.optimizer_encoder.zero_grad()
-
-                    w_ratios.extend(wb_ratios)
-                    w_clipped_flags.extend(wb_clipped_flags)
-                    w_approx_kls.extend(wb_approx_kls)
-                    w_entropy_coeffs.append(float(adaptive_c_ent))
-                    loss_w_policy_sum += loss_wb_policy.item() * wb_size
-                    loss_w_ent_sum += loss_wb_ent.item() * wb_size
-                    processed_w += wb_size
-
-            # --- 共享 HGNN 编码器单次平衡更新 ---
             if has_enc_grad:
-                self.optimizer_encoder.zero_grad()
-                for p, acc in zip(self.encoder_params, enc_grad_accum):
-                    p.grad = acc
-                norm_enc = nn.utils.clip_grad_norm_(self.encoder_params, self.max_grad_norm)
-                if torch.isfinite(torch.as_tensor(norm_enc)):
-                    self.optimizer_encoder.step()
-                else:
-                    self.optimizer_encoder.zero_grad()
+                self._step_shared_encoder(enc_grad_accum)
 
-            # --- (C) 共享 Critic 单次合并反向传播更新（消除同 Epoch 多次 step 的 Adam 偏差） ---
-            loss_val_terms: List[torch.Tensor] = []
-            if n_m > 0:
-                g_m_current, ho_m_current = self._current_manager_critic_inputs()
-                new_val_m = self.manager_critic(
-                    g_m_current.detach(), ho_m_current.detach()
-                ).squeeze(-1)
-                loss_m_val = F.smooth_l1_loss(new_val_m, m_rets, beta=1.0)
-                loss_m_val_epoch = float(loss_m_val.item())
-                loss_val_terms.append(loss_m_val)
-            if n_w > 0:
-                g_w_current, ho_w_current, hb_w_current = self._current_worker_critic_inputs()
-                new_val_w = self.shared_critic(
-                    g_w_current.detach(), ho_w_current.detach(), hb_w_current.detach()
-                ).squeeze(-1)
-                loss_w_val = F.smooth_l1_loss(new_val_w, w_rets, beta=1.0)
-                loss_w_val_epoch = float(loss_w_val.item())
-                loss_val_terms.append(loss_w_val)
+            loss_m_val_epoch, loss_w_val_epoch, gn_c = self._run_critic_epoch(
+                n_m, n_w, m_rets, w_rets, last_metrics["m_val_loss"], last_metrics["w_val_loss"]
+            )
+            if gn_c is not None:
+                grad_norms_critic.append(gn_c)
 
-            if loss_val_terms:
-                total_val_loss = sum(loss_val_terms[1:], loss_val_terms[0])
-                if total_val_loss.requires_grad:
-                    self.optimizer_critic.zero_grad()
-                    (self.c_val * total_val_loss).backward()
-                    norm_c = nn.utils.clip_grad_norm_(self.critic_params, self.max_grad_norm)
-                    norm_c_val = float(norm_c.item() if hasattr(norm_c, "item") else norm_c)
-                    grad_norms_critic.append(norm_c_val)
-                    if torch.isfinite(torch.as_tensor(norm_c)):
-                        self.optimizer_critic.step()
-                    else:
-                        self.optimizer_critic.zero_grad()
-
-            # 汇总最新 Epoch 诊断数据（各角色独立 KL 熔断，仅更新实际执行的分支）
+            processed_m = m_stats["processed"]
             if processed_m > 0:
-                cur_epoch_m_kl = float(sum(m_approx_kls) / len(m_approx_kls))
+                cur_epoch_m_kl = float(sum(m_stats["kls"]) / len(m_stats["kls"]))
                 if cur_epoch_m_kl > self.max_kl or (self.target_kl is not None and cur_epoch_m_kl > 1.5 * self.target_kl):
                     m_early_stopped = True
-                last_metrics["m_policy_loss"] = loss_m_policy_sum / processed_m
-                last_metrics["m_entropy"] = -(loss_m_ent_sum / processed_m)
-                last_metrics["m_clip_fraction"] = float(sum(m_clipped_flags) / len(m_clipped_flags))
-                last_metrics["m_ratio_mean"] = float(sum(m_ratios) / len(m_ratios))
+                last_metrics["m_policy_loss"] = m_stats["policy_sum"] / processed_m
+                last_metrics["m_entropy"] = -(m_stats["ent_sum"] / processed_m)
+                last_metrics["m_clip_fraction"] = float(sum(m_stats["clipped"]) / len(m_stats["clipped"]))
+                last_metrics["m_ratio_mean"] = float(sum(m_stats["ratios"]) / len(m_stats["ratios"]))
                 last_metrics["m_approx_kl"] = cur_epoch_m_kl
-                last_metrics["m_entropy_coeff_effective"] = float(sum(m_entropy_coeffs) / len(m_entropy_coeffs)) if m_entropy_coeffs else float(self.c_ent)
+                last_metrics["m_entropy_coeff_effective"] = float(sum(m_stats["ent_coeffs"]) / len(m_stats["ent_coeffs"])) if m_stats["ent_coeffs"] else float(self.c_ent)
+
+            processed_w = w_stats["processed"]
             if processed_w > 0:
-                cur_epoch_w_kl = float(sum(w_approx_kls) / len(w_approx_kls))
+                cur_epoch_w_kl = float(sum(w_stats["kls"]) / len(w_stats["kls"]))
                 if cur_epoch_w_kl > self.max_kl or (self.target_kl is not None and cur_epoch_w_kl > 1.5 * self.target_kl):
                     w_early_stopped = True
-                last_metrics["w_policy_loss"] = loss_w_policy_sum / processed_w
-                last_metrics["w_entropy"] = -(loss_w_ent_sum / processed_w)
-                last_metrics["w_clip_fraction"] = float(sum(w_clipped_flags) / len(w_clipped_flags))
-                last_metrics["w_ratio_mean"] = float(sum(w_ratios) / len(w_ratios))
+                last_metrics["w_policy_loss"] = w_stats["policy_sum"] / processed_w
+                last_metrics["w_entropy"] = -(w_stats["ent_sum"] / processed_w)
+                last_metrics["w_clip_fraction"] = float(sum(w_stats["clipped"]) / len(w_stats["clipped"]))
+                last_metrics["w_ratio_mean"] = float(sum(w_stats["ratios"]) / len(w_stats["ratios"]))
                 last_metrics["w_approx_kl"] = cur_epoch_w_kl
-                last_metrics["w_entropy_coeff_effective"] = float(sum(w_entropy_coeffs) / len(w_entropy_coeffs)) if w_entropy_coeffs else float(self.c_ent)
+                last_metrics["w_entropy_coeff_effective"] = float(sum(w_stats["ent_coeffs"]) / len(w_stats["ent_coeffs"])) if w_stats["ent_coeffs"] else float(self.c_ent)
 
             mean_gn_actor = float(sum(grad_norms_actor) / len(grad_norms_actor)) if grad_norms_actor else 0.0
             mean_gn_critic = float(sum(grad_norms_critic) / len(grad_norms_critic)) if grad_norms_critic else 0.0
@@ -813,15 +857,10 @@ class HPPOTrainer(BaseGraphPPOTrainer):
                 1.0 if ((n_m > 0 and m_early_stopped) or (n_w > 0 and has_learnable_worker and w_early_stopped)) else 0.0
             )
 
-        # 更新完成后物理重置经验池，准备累积下一批轨迹
         self.manager_buffer.reset()
         self.worker_buffer.reset()
 
         return last_metrics
-
-    def step_entropy_anneal(self, factor: float = 0.9997, min_ent: float = 0.0005):
-        """动作熵正则化系数指数退火，平滑释放策略梯度（保持 min_ent 探索底线）"""
-        self.c_ent = max(min_ent, self.c_ent * factor)
 
     def save_checkpoint(self, filepath: str, extra_meta: Optional[Dict[str, Any]] = None) -> str:
         """保存 HGNN、两个 Actor、共享 Critic、四个独立优化器状态以及可选的训练进度元数据。"""
@@ -840,18 +879,9 @@ class HPPOTrainer(BaseGraphPPOTrainer):
             "encoder_learning_rate": self.lr,
             "critic_learning_rate": self.lr,
         }
-        for key, expected in authoritative_identity.items():
-            if key in external_meta and external_meta[key] != expected:
-                raise ValueError(
-                    f"extra_meta cannot override main-method identity field {key!r}: "
-                    f"received {external_meta[key]!r}, expected {expected!r}."
-                )
-        cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-        try:
-            import numpy as np
-            numpy_rng = np.random.get_state()
-        except ImportError:
-            numpy_rng = None
+        self._check_authoritative_identity(
+            [("extra_meta", external_meta)], authoritative_identity, "main-method"
+        )
         payload = {
             "format_version": MAIN_CHECKPOINT_FORMAT_VERSION,
             "split_learning_rate": self.lr,
@@ -876,29 +906,11 @@ class HPPOTrainer(BaseGraphPPOTrainer):
             "optimizer_placement": self.optimizer_placement.state_dict(),
             "optimizer_encoder": self.optimizer_encoder.state_dict(),
             "optimizer_critic": self.optimizer_critic.state_dict(),
-            "python_rng": random.getstate(),
-            "numpy_rng": numpy_rng,
-            "torch_rng": torch.get_rng_state(),
-            "cuda_rng": cuda_rng,
+            **self._capture_rng_payload(),
         }
         payload.update(external_meta)
         payload.update(authoritative_identity)
-        tmp_path = filepath + ".tmp"
-        for attempt in range(3):
-            try:
-                torch.save(payload, tmp_path)
-                os.replace(tmp_path, filepath)
-                break
-            except (PermissionError, OSError):
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                if attempt == 2:
-                    raise
-                time.sleep(0.15)
-        return filepath
+        return self._atomic_torch_save(payload, filepath)
 
     def load_checkpoint(
         self,
@@ -910,10 +922,7 @@ class HPPOTrainer(BaseGraphPPOTrainer):
         filepath = os.path.abspath(filepath)
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"模型权重不存在: {filepath}")
-        try:
-            payload = torch.load(filepath, map_location=self.device, weights_only=False)
-        except TypeError:
-            payload = torch.load(filepath, map_location=self.device)
+        payload = self._load_torch_payload(filepath, self.device)
         if not isinstance(payload, dict):
             raise ValueError("模型权重文件格式错误：顶层必须为字典。")
         if payload.get("method_id") != self.method_id:
@@ -921,14 +930,10 @@ class HPPOTrainer(BaseGraphPPOTrainer):
         if payload.get("code_id") != self.code_id:
             raise ValueError("Checkpoint code_id 与当前双 Actor 实现不一致。")
         if payload.get("dual_actor_semantics_version") != DUAL_ACTOR_SEMANTICS_VERSION:
-            raise ValueError(
-                "Checkpoint 不具备当前双 Actor 顺序 Option 语义；旧的单 Actor 优化器/先选多次 Split "
-                "检查点不得恢复，请从随机初始化重新训练。"
-            )
+            raise ValueError("Checkpoint 不具备当前双 Actor 顺序 Option 语义，请从随机初始化重新训练。")
         if payload.get("dual_actor_lr_contract_version") != DUAL_ACTOR_LR_CONTRACT_VERSION:
             raise ValueError(
-                "Checkpoint learning-rate contract is obsolete; the current main method requires "
-                "independent Split=3e-4 and Placement=1.5e-4 learning rates. Retrain from scratch."
+                "Checkpoint learning-rate contract mismatch; expected Split=3e-4 and Placement=1.5e-4."
             )
         if payload.get("graph_schema_version") != GRAPH_SCHEMA_VERSION:
             raise ValueError(
@@ -936,7 +941,7 @@ class HPPOTrainer(BaseGraphPPOTrainer):
                 f"当前要求 {GRAPH_SCHEMA_VERSION}，请从随机初始化重新训练。"
             )
         if payload.get("format_version") != MAIN_CHECKPOINT_FORMAT_VERSION:
-            raise ValueError("Checkpoint format is obsolete; old checkpoints are forbidden.")
+            raise ValueError("Checkpoint format version mismatch.")
         expected_learning_rates = {
             "split_learning_rate": self.lr,
             "placement_learning_rate": self.worker_lr,
@@ -997,27 +1002,7 @@ class HPPOTrainer(BaseGraphPPOTrainer):
             self.optimizer_encoder.load_state_dict(payload["optimizer_encoder"])
             self.optimizer_critic.load_state_dict(payload["optimizer_critic"])
         if restore_rng:
-            if "python_rng" in payload and payload["python_rng"] is not None:
-                random.setstate(payload["python_rng"])
-            if "numpy_rng" in payload and payload["numpy_rng"] is not None:
-                try:
-                    import numpy as np
-                    np.random.set_state(payload["numpy_rng"])
-                except ImportError:
-                    pass
-            if "torch_rng" in payload and payload["torch_rng"] is not None:
-                torch_rng = payload["torch_rng"]
-                if isinstance(torch_rng, torch.Tensor):
-                    torch_rng = torch_rng.detach().cpu().to(dtype=torch.uint8)
-                torch.set_rng_state(torch_rng)
-            if payload.get("cuda_rng") is not None and torch.cuda.is_available():
-                cuda_rng = [
-                    state.detach().cpu().to(dtype=torch.uint8)
-                    if isinstance(state, torch.Tensor)
-                    else state
-                    for state in payload["cuda_rng"]
-                ]
-                torch.cuda.set_rng_state_all(cuda_rng)
+            self._restore_rng_payload(payload)
         return payload
 
     def set_lr_multiplier(self, multiplier: float) -> None:

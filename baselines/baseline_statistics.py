@@ -12,7 +12,6 @@ Features:
 from __future__ import annotations
 
 import math
-import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -24,6 +23,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = _THIS_DIR.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
+from common.stats_utils import holm_adjust as _holm_adjust
 from configs.experiment_protocol import FORMAL_SEEDS, FORMAL_SEED_COUNT
 
 
@@ -61,22 +61,6 @@ def parse_seed_spec(specification: str) -> List[int]:
     return seeds
 
 
-def _holm_adjust(p_values: Sequence[float]) -> List[float]:
-    """Apply Holm-Bonferroni step-down adjustment to a sequence of p-values."""
-    m = len(p_values)
-    if m == 0:
-        return []
-    indexed = sorted(enumerate(p_values), key=lambda x: x[1])
-    adjusted = [0.0] * m
-    running_max = 0.0
-    for rank, (orig_idx, p_val) in enumerate(indexed):
-        adj = p_val * (m - rank)
-        adj = min(1.0, max(running_max, adj))
-        running_max = adj
-        adjusted[orig_idx] = float(adj)
-    return adjusted
-
-
 def _rank_biserial(differences: Sequence[float]) -> float:
     """Compute matched-pairs rank-biserial correlation."""
     diffs = np.asarray(differences, dtype=np.float64)
@@ -88,26 +72,6 @@ def _rank_biserial(differences: Sequence[float]) -> float:
     w_neg = np.sum(ranks[nonzero < 0.0])
     total = w_pos + w_neg
     return float((w_pos - w_neg) / total) if total > 0 else 0.0
-
-
-def _attempt_rows(reports: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    rows = []
-    for report in reports:
-        seed = int(report.get("seed", 0))
-        details = report.get("details", {})
-        for method, records in details.items():
-            for rec in records:
-                scenario = Path(str(rec.get("scenario_path", rec.get("scenario", "")))).name
-                rows.append({
-                    "seed": seed,
-                    "method": str(method),
-                    "scenario": scenario,
-                    "completed": bool(rec.get("completed", False)),
-                    "final_cmax": rec.get("final_cmax"),
-                    "elapsed_seconds": float(rec.get("elapsed_seconds", 0.0)),
-                    "controlled_failures": int(rec.get("controlled_failures", 0)),
-                })
-    return rows
 
 
 def aggregate_reports(

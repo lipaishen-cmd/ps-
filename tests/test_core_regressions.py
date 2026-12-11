@@ -15,7 +15,7 @@ for extra in (ROOT, ROOT / "environment", ROOT / "agent"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
-from data_models import Batch, DynamicInsertEvent, GlobalResult, Machine, Order, Solution, MACHINE_CONFIGS, POOL_D, allocate_uid  # noqa: E402
+from data_models import Batch, GlobalResult, Machine, Order, MACHINE_CONFIGS, POOL_D, allocate_uid  # noqa: E402
 from decoder import decode_machine, full_decode  # noqa: E402
 from solution_lifecycle import create_empty_solution, validate_solution  # noqa: E402
 from atomic_transaction import OptionTransaction  # noqa: E402
@@ -24,7 +24,7 @@ from critics import SharedValueCritic  # noqa: E402
 from graph_builder import PCBGraphBuilder  # noqa: E402
 from reward import compute_micro_step_reward  # noqa: E402
 from rollout_buffer import ManagerRolloutBuffer, WorkerRolloutBuffer  # noqa: E402
-from scope_selector import _waterfill_lower_bound, select_physics_deficit_scope  # noqa: E402
+from scope_selector import _waterfill_lower_bound  # noqa: E402
 from worker_policy import WorkerPolicy  # noqa: E402
 from manager_policy import ManagerPolicy  # noqa: E402
 from baselines.baseline_config import BaselineConfig  # noqa: E402
@@ -225,7 +225,7 @@ class CoreRegressionsTest(unittest.TestCase):
         res_spt = run_rule_scenario(path, "SPT", cfg)
         self.assertTrue(res_ect.completed)
         self.assertTrue(res_spt.completed)
-        # Pathological ECT previously blew up > 1.8x SPT; machine-completion ECT must stay competitive
+        # Machine-completion ECT must stay competitive relative to SPT.
         self.assertLess(float(res_ect.final_cmax), 1.25 * float(res_spt.final_cmax))
 
     def test_etdqn_large_margin_avoids_q_inversion_under_negative_return(self):
@@ -758,6 +758,27 @@ class CoreRegressionsTest(unittest.TestCase):
             dp_b, _ = trainer_batched._recompute_distribution(place_sample)
             dp_s, _ = trainer_single._recompute_distribution(place_sample)
             self.assertLess((dp_b.probs - dp_s.probs).abs().max().item(), 1e-5)
+
+    def test_refactored_cli_aliases_and_dataset_generator_contracts(self):
+        import tempfile
+        import openpyxl
+        from dynamic_multi_scenario_trainer import main as trainer_main
+        from baselines.unified_evaluator import canonical_method, register_methods
+        from data.generators import build_three_group_dynamic_dataset as gen
+
+        with self.assertRaises(SystemExit) as ctx:
+            trainer_main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+
+        register_methods(extra_aliases={"TEST_ALIAS": "S_BASE"})
+        self.assertEqual(canonical_method("test_alias"), "S_BASE")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wb_path = Path(tmp) / "missing_sheet.xlsx"
+            wb = openpyxl.Workbook()
+            wb.save(wb_path)
+            with self.assertRaises(ValueError):
+                gen._load_split_isolated_pools(wb_path)
 
 
 if __name__ == "__main__":

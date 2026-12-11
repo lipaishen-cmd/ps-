@@ -3,9 +3,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-import csv
-import json
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from common.io_utils import write_csv_rows as write_csv, write_json_atomic as write_json
 from experiments.statistical_comparison.prepare_panel import (
     METHODS, assemble_test_panel, load_records, registered_scenarios,
     select_deployable_rules, sha256,
@@ -23,21 +21,6 @@ from experiments.statistical_comparison.paired_inference import (
 )
 
 OUT_ROOT = ROOT / "result" / "统计检验" / "测试集配对比较"
-
-
-def write_csv(path: Path, rows: list[dict]):
-    if not rows:
-        return
-    fields = list(dict.fromkeys(key for row in rows for key in row))
-    with path.open("w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def write_json(path: Path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8")
 
 
 def seeds_from_text(value: str):
@@ -52,7 +35,7 @@ def seeds_from_text(value: str):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", action="append", required=True,
-                        help="Canonical evaluation CSV, ig_runs.csv, or rule_replay.json; repeat")
+                        help="Canonical evaluation CSV, ig_runs.csv, or rule_scenario_results.csv; repeat")
     parser.add_argument("--seeds", default="1,2,3", help="Best-checkpoint seeds: default 1,2,3; 1 is single-run fallback")
     parser.add_argument("--alpha", type=float, default=.05)
     parser.add_argument("--output", help="New output directory; existing directory is rejected")

@@ -122,9 +122,9 @@ def _parse_drill_grade(grade_str: str, order_id: str, *, strict: bool = True) ->
 
 def build_eligible_machines(order: Order, *, strict: bool = True) -> List[str]:
     """
-    为单个订单生成合格机器 ID 列表（规范 2.2 节、3.1 节 TC-04A）。
+    为单个订单生成合格机器 ID 列表。
 
-    双资源池独立约束（TC-10）：
+    双资源池独立约束：
       - PROCESS_DRILL 订单 → 仅限 Pool D 机器（D1~D8）
       - PROCESS_BACKDRILL 订单 → 仅限 Pool B 机器（B1~B2）
       - 任何跨池结果均抛出异常
@@ -182,7 +182,7 @@ def build_eligibility_matrix(orders: List[Order], *, strict: bool = True) -> Dic
 
 def validate_cross_pool_isolation(orders: List[Order]) -> None:
     """
-    TC-10：验证双资源池独立约束。
+    验证双资源池独立约束。
     遍历所有订单，确保无跨池资格赋值。
     任何违规立即 raise ValueError。
     """
@@ -191,14 +191,14 @@ def validate_cross_pool_isolation(orders: List[Order]) -> None:
         for mid in order.eligible_machines:
             if mid not in ALL_MACHINES:
                 raise ValueError(
-                    f"TC-10 FAIL: Order {order.order_id} 的合格机器 '{mid}' 不在全局机器注册表中。"
+                    f"Order {order.order_id} 的合格机器 '{mid}' 不在全局机器注册表中。"
                 )
             actual_pool = ALL_MACHINES[mid].pool_type
             if actual_pool != expected_pool:
                 raise ValueError(
-                    f"TC-10 FAIL: 跨池资格赋值！"
+                    f"跨池资格赋值！"
                     f"Order {order.order_id}（工步={order.process_type}，所属池={expected_pool}）"
                     f"被分配到机器 {mid}（所属池={actual_pool}）。"
-                    f"违反了双资源池独立约束（规范 2.2 节、假设 4）。"
+                    f"违反了双资源池独立约束。"
                 )
     # 全部通过

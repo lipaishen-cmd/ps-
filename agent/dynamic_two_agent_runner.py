@@ -10,11 +10,10 @@ Agent1 (ManagerPolicy) 选择拆分模板，Agent2 (WorkerPolicy) 为模板中�
 
 from __future__ import annotations
 
-import copy
 import os
 import sys
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +25,7 @@ for _p in (_THIS_DIR, _ENVIRONMENT_DIR, _ROOT_DIR):
 
 import torch  # noqa: E402
 
-from data_models import Batch, Order, Solution  # noqa: E402
+from data_models import Order, Solution  # noqa: E402
 from decoder import decode_machine  # noqa: E402
 from dynamic_event_manager import (  # noqa: E402
     DynamicEventManager,
@@ -89,11 +88,6 @@ class DynamicDecision:
         return self.committed and bool(self.worker_records)
 
     @property
-    def raw_actor_feasibility(self) -> float:
-        """Actor 自主方案可行性：1.0 表示物理合法并被采纳，0.0 表示非法被拒。"""
-        return 1.0 if self.committed else 0.0
-
-    @property
     def actor_cmax(self) -> Optional[float]:
         return float(self.candidate_solution.makespan) if self.candidate_solution is not None else (
             float(self.actor_candidate_solution.makespan) if self.actor_candidate_solution is not None else None
@@ -136,15 +130,7 @@ class DynamicTwoAgentRunner:
         committed: Solution,
         context: DynamicRescheduleContext,
     ) -> float:
-        """
-        不使用启发式参考解的双 Actor 强化学习奖励函数：
-          - "autonomous_telescopic" / "scaled_relative" / "relative" (默认推荐):
-            R_e = - (Cmax(committed) - Cmax(context.base_solution)) / kappa_R, kappa_R = 10.0
-            基于事件前后最大完工时间差值，减少不同算例绝对工期尺度对奖励数值的影响。
-          - "autonomous_scaled" / "scaled_absolute" / "absolute":
-            R_e = - Cmax(committed) / kappa_R, kappa_R = 10.0
-            直接最小化当前累计最大完工时间。
-        """
+        """计算双 Actor 增量式完工时间奖励：R_e = -(Cmax(committed) - Cmax(base)) / kappa_R。"""
         if self.reward_mode in ("scaled_absolute", "autonomous_scaled", "absolute"):
             raise ValueError(
                 "Absolute reward modes were removed; reward.py defines the sole incremental contract."
@@ -600,74 +586,65 @@ class DynamicTwoAgentRunner:
         decision.affected_uids = list(curr_ctx.affected_uids)
         decision.scope_ratio = float(getattr(curr_ctx, "scope_ratio", 0.0))
 
-        initial_k = curr_ctx.k_scope
-        curr_k = curr_ctx.k_scope
         expansion_count = 0
-        total_unfrozen = len([
-            b for q in curr_ctx.base_solution.machine_queues.values()
-            for b in q.batches if b.u_id not in curr_ctx.frozen_uids
-        ])
-
-        while True:
+        candidate = None
+        try:
+            (
+                candidate,
+                partition_plan,
+                manager_records,
+                actions,
+                worker_log_probs,
+                worker_records,
+                chronological_records,
+                worker_errors,
+            ) = self._run_sequential_options(curr_ctx, order, deterministic)
+            decision.partition_plan = dict(partition_plan)
+            decision.manager_records = manager_records
+            decision.worker_actions = actions
+            decision.worker_log_probs = worker_log_probs
+            decision.worker_records = worker_records
+            decision.chronological_records = chronological_records
+            decision.errors.extend(worker_errors)
+            new_record = next(
+                (record for record in manager_records if record["order_id"] == order.order_id),
+                None,
+            )
+            if new_record is not None:
+                decision.template = partition_plan.get(order.order_id)
+                decision.manager_action_idx = new_record["action_idx"]
+                decision.manager_log_prob = float(new_record["log_prob"].item())
+                decision.manager_g = new_record["g"]
+                decision.manager_h_order = new_record["h_order"]
+                decision.manager_templates = new_record["templates"]
+                decision.manager_mask = new_record["mask"]
+                decision.manager_value = new_record["value"]
+        except Exception as exc:
+            decision.errors.append(f"两个 Actor 自主生成候选解失败: {exc}")
             candidate = None
-            try:
-                (
-                    candidate,
-                    partition_plan,
-                    manager_records,
-                    actions,
-                    worker_log_probs,
-                    worker_records,
-                    chronological_records,
-                    worker_errors,
-                ) = self._run_sequential_options(curr_ctx, order, deterministic)
-                decision.partition_plan = dict(partition_plan)
-                decision.manager_records = manager_records
-                decision.worker_actions = actions
-                decision.worker_log_probs = worker_log_probs
-                decision.worker_records = worker_records
-                decision.chronological_records = chronological_records
-                decision.errors.extend(worker_errors)
-                new_record = next(
-                    (record for record in manager_records if record["order_id"] == order.order_id),
-                    None,
-                )
-                if new_record is not None:
-                    decision.template = partition_plan.get(order.order_id)
-                    decision.manager_action_idx = new_record["action_idx"]
-                    decision.manager_log_prob = float(new_record["log_prob"].item())
-                    decision.manager_g = new_record["g"]
-                    decision.manager_h_order = new_record["h_order"]
-                    decision.manager_templates = new_record["templates"]
-                    decision.manager_mask = new_record["mask"]
-                    decision.manager_value = new_record["value"]
-            except Exception as exc:
-                decision.errors.append(f"两个 Actor 自主生成候选解失败: {exc}")
-                candidate = None
 
-            if candidate is not None:
-                decision.actor_candidate_solution = candidate.copy()
-                # 严格经过原子事务的物理与拓扑约束检验
-                tx = self.manager.begin_transaction(curr_ctx)
-                ok, committed, errors = tx.commit(candidate)
-                if ok:
-                    decision.committed = True
-                    decision.candidate_solution = committed.copy()
-                    decision.cmax_after = float(committed.makespan)
-                    decision.affected_uids = list(curr_ctx.affected_uids)
-                    decision.reward = self._compute_event_reward(committed, curr_ctx)
-                    decision.scope_mode = getattr(curr_ctx, "scope_mode", "causal_physics")
-                    decision.lower_bound_cmax = float(getattr(curr_ctx, "lower_bound_cmax", 0.0))
-                    decision.zero_disturbance_optimal = bool(getattr(curr_ctx, "zero_disturbance_optimal", False))
-                    decision.causal_candidate_count = len(getattr(curr_ctx, "causal_candidate_uids", ()))
-                    decision.initial_k_scope = len(curr_ctx.affected_uids)
-                    decision.effective_k_scope = len(curr_ctx.affected_uids)
-                    decision.expansion_count = expansion_count
-                    decision.scope_ratio = getattr(curr_ctx, "scope_ratio", 0.0)
-                    decision.response_time_seconds = time.perf_counter() - start_event_t
-                    return decision
-                decision.errors.extend(errors)
-            break
+        if candidate is not None:
+            decision.actor_candidate_solution = candidate.copy()
+            # 严格经过原子事务的物理与拓扑约束检验
+            tx = self.manager.begin_transaction(curr_ctx)
+            ok, committed, errors = tx.commit(candidate)
+            if ok:
+                decision.committed = True
+                decision.candidate_solution = committed.copy()
+                decision.cmax_after = float(committed.makespan)
+                decision.affected_uids = list(curr_ctx.affected_uids)
+                decision.reward = self._compute_event_reward(committed, curr_ctx)
+                decision.scope_mode = getattr(curr_ctx, "scope_mode", "causal_physics")
+                decision.lower_bound_cmax = float(getattr(curr_ctx, "lower_bound_cmax", 0.0))
+                decision.zero_disturbance_optimal = bool(getattr(curr_ctx, "zero_disturbance_optimal", False))
+                decision.causal_candidate_count = len(getattr(curr_ctx, "causal_candidate_uids", ()))
+                decision.initial_k_scope = len(curr_ctx.affected_uids)
+                decision.effective_k_scope = len(curr_ctx.affected_uids)
+                decision.expansion_count = expansion_count
+                decision.scope_ratio = getattr(curr_ctx, "scope_ratio", 0.0)
+                decision.response_time_seconds = time.perf_counter() - start_event_t
+                return decision
+            decision.errors.extend(errors)
 
         decision.initial_k_scope = len(curr_ctx.affected_uids)
         decision.effective_k_scope = len(curr_ctx.affected_uids)

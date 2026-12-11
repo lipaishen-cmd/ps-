@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
-import csv
 import json
 import math
 import os
-import random
 import sys
-import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -24,78 +20,20 @@ PROJECT_ROOT = THIS_DIR.parents[1]
 ABLATION_RESULTS_ROOT = PROJECT_ROOT / "result" / "消融实验"
 SINGLE_ACTOR_RESULTS_DIR = ABLATION_RESULTS_ROOT
 
-# 主方法与唯一消融方法标识
+# 主方法与消融方法标识
 PROPOSED_METHOD_ID = "AD-HG-DAPPO"
-SINGLE_ACTOR_METHOD_ID = "AD-HG-SAPPO"  # 唯一消融：层级双策略 PPO 到统一单策略 PPO
+SINGLE_ACTOR_METHOD_ID = "AD-HG-SAPPO"
 
 
-def ensure_ablation_result_tree() -> None:
-    """创建主结果根目录和唯一单 Actor 消融结果目录。"""
-    for result_dir in (ABLATION_RESULTS_ROOT, SINGLE_ACTOR_RESULTS_DIR):
-        result_dir.mkdir(parents=True, exist_ok=True)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
+from common.paths import ensure_project_paths
 
-for rel_path in (
-    PROJECT_ROOT,
-    PROJECT_ROOT / "environment",
-    PROJECT_ROOT / "agent",
-):
-    path_str = str(rel_path.resolve())
-    if path_str not in sys.path:
-        sys.path.insert(0, path_str)
+ensure_project_paths()
 
-from data_models import POOL_D, Batch, DynamicInsertEvent, Order, Solution
-from dynamic_event_manager import DynamicEventManager, DynamicRescheduleContext
-from dynamic_two_agent_runner import DynamicDecision, DynamicTwoAgentRunner
-from dynamic_validator import load_dynamic_orders_and_events
+from data_models import POOL_D, Order, Solution
 from hppo_trainer import HPPOTrainer
-
-
-def resolve_independent_stage_protocol(
-    stage: int,
-    seed: int,
-) -> Tuple[List[str], List[str], List[int], List[int]]:
-    """返回与主方法完全一致的独立 Stage 训练/选模协议。
-
-    每个 Stage 都从随机初始化开始，绝不继承上一 Stage 权重。训练预算取自
-    每个独立 Stage 的 6 个场景各 300 episode 配额；每完成一轮 s1..s6 后更新一次 PPO。
-    验证窗口严格复用主训练器的固定两场景协议。最后一个返回值是规模升序循环
-    得到的场景索引序列，长度严格等于该 Stage 的 1800 episode 正式预算。
-    """
-    if stage not in (1, 2, 3):
-        raise ValueError(f"独立训练 stage 必须为 1..3，收到 {stage!r}。")
-
-    from dynamic_multi_scenario_trainer import (
-        STAGE_VALIDATION_FILENAMES,
-        compute_stage_only_quotas,
-    )
-
-    train_scenarios = resolve_evaluation_scenarios(split="train", stage=stage)
-    quotas = compute_stage_only_quotas(stage_index=stage)
-    if len(train_scenarios) != len(quotas):
-        raise RuntimeError(
-            f"Stage {stage} 训练场景数与正式配额数不一致："
-            f"scenarios={len(train_scenarios)}, quotas={len(quotas)}。"
-        )
-
-    val_by_name = {
-        Path(path).name: path
-        for path in resolve_evaluation_scenarios(split="val", stage=stage)
-    }
-    expected_val_names = STAGE_VALIDATION_FILENAMES[stage]
-    missing_val = [name for name in expected_val_names if name not in val_by_name]
-    if missing_val:
-        raise FileNotFoundError(
-            f"Stage {stage} 固定验证窗口缺少场景: {missing_val}。"
-        )
-    val_scenarios = [val_by_name[name] for name in expected_val_names]
-
-    # 严格按算例从小到大依次循环 (s1..s6)；更新节奏由训练器每 6 场景执行一次。
-    schedule = [i % len(train_scenarios) for i in range(sum(quotas))]
-
-    if len(schedule) != sum(quotas):
-        raise RuntimeError("独立 Stage 训练调度长度与正式配额总和不一致。")
-    return train_scenarios, val_scenarios, quotas, schedule
 
 
 # 2. 评估数据结构定义
@@ -135,7 +73,7 @@ class ScenarioEvaluationRecord:
     total_events: int                    # 总事件数
     committed_events: int                # 成功原子提交的事件数
     controlled_failures: int             # 受控失败数 (1 if not completed else 0)
-    # 车间动态稳定性扰动指标 (式 10 与第 10.5 节规范)
+    # 车间动态稳定性扰动指标
     moved_old_batches: int               # 发生机台迁移或顺序变化的既有旧批次数（消除插入平移误差）
     machine_reassigned_batches: int      # 跨机台物理搬移的旧批次数
     queue_order_inversions: int          # 同一机台队列内原本前后的两个旧批次发生相对次序倒置的对数
@@ -481,71 +419,3 @@ def format_ablation_markdown_table(
         )
 
     return "\n".join(lines)
-
-
-def generate_ablation_latex_table(
-    summaries: List[AblationSummaryStatistics],
-    anchor_id: str = PROPOSED_METHOD_ID,
-) -> str:
-    """生成符合顶刊规范 (IEEE Transactions / Elsevier) 的综合消融实验 LaTeX 三线表。"""
-    latex_lines = [
-        r"\begin{table*}[t]",
-        r"\centering",
-        r"\caption{Ablation Study Results on the Representative Large-Scale Dynamic PCB Benchmarks (Stage 3)}",
-        r"\label{tab:master_ablation_results}",
-        r"\resizebox{\textwidth}{!}{",
-        r"\begin{tabular}{llcccccccc}",
-        r"\toprule",
-        r"\textbf{Category} & \textbf{Variant Configuration} & \textbf{Feasible (\%)} & \textbf{Valid / Total} & \textbf{Makespan $C_{\max}$ (min)} & \textbf{Gap (\%)} & \textbf{Moved Batches} & \textbf{Inversions} & \textbf{$\Delta S$ (min)} & \textbf{Time (s)} \\",
-        r"\midrule",
-    ]
-
-    anchor_cmax: Optional[float] = None
-    for s in summaries:
-        if s.ablation_id == anchor_id and s.mean_cmax is not None:
-            anchor_cmax = s.mean_cmax
-            break
-
-    last_cat = ""
-    for s in summaries:
-        cat = s.category
-        name = s.ablation_id
-        feas_str = f"{s.raw_feasibility_rate * 100.0:.1f}\\%"
-        cnt_str = f"{s.completed_scenarios} / {s.total_evaluated_scenarios}"
-
-        if s.mean_cmax is not None:
-            cmax_val = s.mean_cmax
-            cmax_std = s.std_cmax if s.std_cmax else 0.0
-            cmax_str = f"{cmax_val:.2f} $\\pm$ {cmax_std:.2f}"
-            gap_str = f"{((cmax_val - anchor_cmax) / anchor_cmax * 100.0):+.2f}\\%" if (anchor_cmax and name != anchor_id) else "---"
-        else:
-            cmax_str = "N/A"
-            gap_str = "N/A"
-
-        moved = f"{s.mean_moved_batches:.1f}"
-        invs = f"{s.mean_queue_inversions:.1f}"
-        dev = f"{s.mean_start_time_deviation:.2f}"
-        elapsed = f"{s.mean_elapsed_seconds:.2f}"
-
-        if cat != last_cat and last_cat != "":
-            latex_lines.append(r"\midrule")
-        last_cat = cat
-
-        clean_cat = cat.replace("&", r"\&")
-        clean_name = name.replace("_", r"\_").replace("&", r"\&")
-        if name == anchor_id:
-            latex_lines.append(
-                f"\\textbf{{{clean_cat}}} & \\textbf{{{clean_name}}} & \\textbf{{{feas_str}}} & \\textbf{{{cnt_str}}} & \\textbf{{{cmax_str}}} & \\textbf{{{gap_str}}} & \\textbf{{{moved}}} & \\textbf{{{invs}}} & \\textbf{{{dev}}} & \\textbf{{{elapsed}}} \\\\"
-            )
-        else:
-            latex_lines.append(
-                f"{clean_cat} & {clean_name} & {feas_str} & {cnt_str} & {cmax_str} & {gap_str} & {moved} & {invs} & {dev} & {elapsed} \\\\"
-            )
-
-    latex_lines.extend([
-        r"\bottomrule",
-        r"\end{tabular}",
-        r"}",
-        r"\end{table*}",
-    ])
-    return "\n".join(latex_lines)

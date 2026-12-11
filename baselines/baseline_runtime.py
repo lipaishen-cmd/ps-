@@ -12,7 +12,7 @@ import math
 import os
 import sys
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -29,12 +29,10 @@ for _path in (
 
 from baseline_config import BaselineConfig
 from data_models import DynamicInsertEvent, MachineQueue, POOL_D, Solution
-from decoder import decode_machine, full_decode
+from decoder import decode_machine
 from dynamic_event_manager import DynamicEventManager, DynamicRescheduleContext
 from dynamic_validator import load_dynamic_orders_and_events
 from partition_template_generator import generate_partition_templates
-from scope_selector import DEFAULT_SCOPE_MODE
-from solution_lifecycle import normalize_solution
 from time_model import processing_time
 
 
@@ -98,15 +96,6 @@ def _build_manager(scenario_path: str, config: BaselineConfig) -> DynamicEventMa
         delta_k=config.delta_k,
         formal_mode=config.formal_mode,
         scope_mode=config.scope_mode,
-    )
-
-
-def _unfrozen_old_count(context: DynamicRescheduleContext) -> int:
-    return sum(
-        1
-        for queue in context.base_solution.machine_queues.values()
-        for batch in queue.batches
-        if batch.order_id not in context.new_order_ids and batch.u_id not in context.frozen_uids
     )
 
 
@@ -345,56 +334,49 @@ def run_rule_scenario(
     while manager.pending_event_ids:
         event_started = time.perf_counter()
         context = manager.trigger_next_event()
-        initial_k = context.k_scope
         current_context = context
         committed_this_event = False
         errors: List[str] = []
 
-        while True:
-            try:
-                if canonical_rule == "S_BASE":
-                    candidate = manager.run_independent_baseline(
-                        current_context,
-                        max_templates=config.max_partition_templates,
-                    )
-                    current_context = manager.active_context
-                    build_errors: Tuple[str, ...] = ()
-                else:
-                    candidate, build_errors = _build_rule_candidate(
-                        manager,
-                        current_context,
-                        canonical_rule,
-                        config.max_partition_templates,
-                    )
-                if candidate is not None:
-                    transaction = manager.begin_transaction(current_context)
-                    ok, solution, commit_errors = transaction.commit(candidate)
-                    if ok:
-                        records.append(
-                            EventRecord(
-                                event_id=current_context.event.event_id,
-                                event_time=float(current_context.event_time),
-                                scope_k=int(current_context.k_scope),
-                                scope_ratio=float(current_context.scope_ratio),
-                                committed=True,
-                                action=canonical_rule,
-                                cmax_before=float(current_context.base_solution.makespan),
-                                cmax_after=float(solution.makespan),
-                                decision_s=time.perf_counter() - event_started,
-                            )
+        try:
+            if canonical_rule == "S_BASE":
+                candidate = manager.run_independent_baseline(
+                    current_context,
+                    max_templates=config.max_partition_templates,
+                )
+                current_context = manager.active_context
+                build_errors: Tuple[str, ...] = ()
+            else:
+                candidate, build_errors = _build_rule_candidate(
+                    manager,
+                    current_context,
+                    canonical_rule,
+                    config.max_partition_templates,
+                )
+            if candidate is not None:
+                transaction = manager.begin_transaction(current_context)
+                ok, solution, commit_errors = transaction.commit(candidate)
+                if ok:
+                    records.append(
+                        EventRecord(
+                            event_id=current_context.event.event_id,
+                            event_time=float(current_context.event_time),
+                            scope_k=int(current_context.k_scope),
+                            scope_ratio=float(current_context.scope_ratio),
+                            committed=True,
+                            action=canonical_rule,
+                            cmax_before=float(current_context.base_solution.makespan),
+                            cmax_after=float(solution.makespan),
+                            decision_s=time.perf_counter() - event_started,
                         )
-                        committed += 1
-                        committed_this_event = True
-                        break
+                    )
+                    committed += 1
+                    committed_this_event = True
+                else:
                     errors.extend(commit_errors)
-                errors.extend(build_errors)
-            except Exception as exc:
-                errors.append(str(exc))
-
-            expanded = _expand_scope(manager, current_context, initial_k)
-            if expanded is None:
-                break
-            current_context = expanded
+            errors.extend(build_errors)
+        except Exception as exc:
+            errors.append(str(exc))
 
         if not committed_this_event:
             failure = "；".join(errors) if errors else "规则未能生成可提交的完整候选解。"

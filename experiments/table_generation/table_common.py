@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -11,14 +10,15 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-for _directory in (
-    ROOT,
-    ROOT / "agent",
-    ROOT / "environment",
-    ROOT / "experiments" / "ablations" / "single_actor",
-):
-    if str(_directory) not in sys.path:
-        sys.path.insert(0, str(_directory))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from common.io_utils import sha256_file
+from common.paths import ensure_project_paths
+
+ensure_project_paths()
+if str(ROOT / "experiments" / "ablations" / "single_actor") not in sys.path:
+    sys.path.insert(0, str(ROOT / "experiments" / "ablations" / "single_actor"))
 
 from data_models import POOL_D
 from experiments.ablations.single_actor.train_single_actor import load_single_actor_trainer
@@ -31,7 +31,7 @@ def load_table_config(path: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     if cfg.get("schema") != "paper_tables_v1":
         raise ValueError("Paper tables configuration schema must be paper_tables_v1.")
-    digest = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+    digest = sha256_file(cfg_path)
     return cfg, digest
 
 

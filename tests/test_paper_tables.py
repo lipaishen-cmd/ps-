@@ -23,7 +23,7 @@ from generate_paper_tables import (
     win_tie_loss,
 )
 
-# Reference numbers from Table 23a / PDF Section 1.2 & 1.3 for deterministic regression check
+# Deterministic baseline fixture for table-generation regression checks
 _BASELINE_30_FIXTURE = [
     # stage_num, sid, split, orders, events, arrival, proposed, ablation, S_BASE, FIFO, SPT, LPT, EDD, ECT
     (1, "scenario_train_000", "train", 14, 5, "uniform", 176.62, 185.87, 225.3, 208.48, 221.7, 210.1, 221.7, 318.4),
@@ -86,7 +86,7 @@ class PaperTablesTests(unittest.TestCase):
             out_dir = tmp / "tables"
             inline = generate_all_tables_from_csv(csv_path=str(csv_path), output_dir=str(out_dir))
 
-            # Exact PDF Section 1.2 & 1.3 assertions
+            # Deterministic regression assertions
             self.assertEqual(inline["deployable_rule_by_stage"], {"S1": "LPT", "S2": "S_BASE", "S3": "LPT"})
             self.assertEqual(inline["win_tie_loss"]["all_main_vs_s_base"], [26, 2, 2])
             self.assertEqual(inline["win_tie_loss"]["all_main_vs_min_rule"], [24, 3, 3])

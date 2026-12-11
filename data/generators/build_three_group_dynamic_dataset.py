@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import os
@@ -48,6 +47,10 @@ for _path in (_PROJECT_ROOT, _ENVIRONMENT_DIR):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from common.io_utils import sha256_file as _sha256
+from common.paths import ensure_project_paths
+
+ensure_project_paths()
 from dynamic_validator import load_dynamic_orders_and_events, validate_dynamic_excel
 
 
@@ -242,14 +245,6 @@ def _specifications() -> List[ScenarioSpec]:
     return specs
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _quantile(sorted_values: Sequence[float], probability: float) -> float:
     if not sorted_values:
         raise ValueError("cannot compute an empirical quantile of an empty sample")
@@ -372,19 +367,7 @@ def _load_split_isolated_pools(
     sheet_names = list(workbook.sheetnames)
     workbook.close()
     if "测算数据" not in sheet_names:
-        # Backward compatibility for static Sheet1..5 workbooks when passed explicitly
-        legacy = _load_split_isolated_pools(source_path)
-        wls = sorted(x.processing_workload for x in legacy)
-        quants = (_quantile(wls, 0.2), _quantile(wls, 0.4), _quantile(wls, 0.6), _quantile(wls, 0.8))
-        return {"train": legacy, "val": legacy, "test": legacy}, quants, {
-            "total_verified_rows": len(legacy),
-            "authentic_drill_lots": len(legacy),
-            "excluded_backdrill_lots": 0,
-            "unique_drill_models": 0,
-            "cross_split_shared_models": 0,
-            "cross_split_shared_source_uids": 0,
-            "cross_split_shared_physical_tuples": 0,
-        }
+        raise ValueError(f"源工作簿缺少 '测算数据' 工作表: {source_path}")
 
     authentic_lots, raw_meta = _load_workshop_raw_lots(source_path)
     wls = sorted(x.processing_workload for x in authentic_lots)
@@ -562,259 +545,6 @@ def _load_split_isolated_pools(
         "cross_split_shared_physical_tuples": shared_sigs,
     }
     return pools, (p20, p40, p60, p80), audit
-
-
-def _load_split_isolated_pools(
-    source_path: Path,
-    seed: int = 20261128,
-) -> Tuple[Dict[str, List[SourceOrder]], Tuple[float, float, float, float], Dict[str, Any]]:
-    """Build strictly model-disjoint and signature-disjoint train/val/test order pools."""
-    workbook = openpyxl.load_workbook(source_path, read_only=True, data_only=True)
-    sheet_names = list(workbook.sheetnames)
-    workbook.close()
-    if "测算数据" not in sheet_names:
-        # Backward compatibility for static Sheet1..5 workbooks when passed explicitly
-        legacy = _load_split_isolated_pools(source_path)
-        wls = sorted(x.processing_workload for x in legacy)
-        quants = (_quantile(wls, 0.2), _quantile(wls, 0.4), _quantile(wls, 0.6), _quantile(wls, 0.8))
-        return {"train": legacy, "val": legacy, "test": legacy}, quants, {
-            "total_verified_rows": len(legacy),
-            "authentic_drill_lots": len(legacy),
-            "excluded_backdrill_lots": 0,
-            "unique_drill_models": 0,
-            "cross_split_shared_models": 0,
-            "cross_split_shared_source_uids": 0,
-            "cross_split_shared_physical_tuples": 0,
-        }
-
-    authentic_lots, raw_meta = _load_workshop_raw_lots(source_path)
-    wls = sorted(x.processing_workload for x in authentic_lots)
-    p20, p40, p60, p80 = (_quantile(wls, p) for p in (0.20, 0.40, 0.60, 0.80))
-    model_to_split = _partition_models_disjointly(authentic_lots)
-
-    rng = random.Random(seed)
-    q_support = [x.q for x in authentic_lots]
-    n_min = min(x.holes_per_panel for x in authentic_lots)
-    n_max = max(x.holes_per_panel for x in authentic_lots)
-    pools: Dict[str, List[SourceOrder]] = {"train": [], "val": [], "test": []}
-    seen_uids: Dict[str, set] = {sp: set() for sp in pools}
-    seen_sigs_global: Dict[Tuple[Any, ...], str] = {}
-
-    # Seed each split exclusively with its authentic workshop lots (prefer authentic uniqueness)
-    for item in authentic_lots:
-        sp = model_to_split[item.model_id]
-        tagged = SourceOrder(
-            source_uid=f"MES_{sp.upper()}::{item.source_uid.split('::', 1)[1]}",
-            source_sheet=item.model_id,
-            process_type=item.process_type,
-            q=item.q,
-            efficiency=item.efficiency,
-            max_stack=item.max_stack,
-            holes_per_panel=item.holes_per_panel,
-            raw_grade=item.raw_grade,
-            stack_count=item.stack_count,
-            processing_workload=item.processing_workload,
-            model_id=item.model_id,
-            tier="authentic_workshop",
-            workshop_substep=item.workshop_substep,
-            priority_hint=item.priority_hint,
-        )
-        sig = _physical_signature(tagged)
-        # Ensure physical tuples never collide across train/val/test even among raw twins
-        if sig in seen_sigs_global and seen_sigs_global[sig] != sp:
-            n_adj = max(220, tagged.holes_per_panel + (37 if sp == "val" else 73))
-            tagged = SourceOrder(
-                **{
-                    **tagged.__dict__,
-                    "holes_per_panel": n_adj,
-                    "processing_workload": (n_adj * tagged.stack_count) / tagged.efficiency,
-                }
-            )
-            sig = _physical_signature(tagged)
-        seen_sigs_global[sig] = sp
-        seen_uids[sp].add(tagged.source_uid)
-        pools[sp].append(tagged)
-
-    # Expand each split independently within its OWN product models so all 3 workload bands
-    # can sample large Stage-3 scenarios (72 orders) without replacement or cross-split leakage.
-    target_band_minimums = {"low": 60, "mid": 90, "high": 65}
-    for sp in ("train", "val", "test"):
-        seeds_for_sp = list(pools[sp])
-        # Keep grade diversity calibrated across generated shift lots
-        seq = 1
-        attempts = 0
-        while attempts < 20000:
-            low_n = sum(x.processing_workload <= p40 for x in pools[sp])
-            mid_n = sum(p20 < x.processing_workload <= p80 for x in pools[sp])
-            high_n = sum(x.processing_workload >= p60 for x in pools[sp])
-            if (
-                len(pools[sp]) >= 150
-                and low_n >= target_band_minimums["low"]
-                and mid_n >= target_band_minimums["mid"]
-                and high_n >= target_band_minimums["high"]
-            ):
-                break
-            attempts += 1
-            base = rng.choice(seeds_for_sp)
-            if low_n < target_band_minimums["low"]:
-                target_band = "low"
-            elif high_n < target_band_minimums["high"]:
-                target_band = "high"
-            elif mid_n < target_band_minimums["mid"]:
-                target_band = "mid"
-            else:
-                target_band = rng.choice(("low", "mid", "high"))
-
-            s_new = rng.choice((base.max_stack, 1, 2, 3))
-            q_base = rng.choice(q_support)
-            if target_band == "low":
-                q_new = max(2, min(18, int(round(q_base * rng.uniform(0.35, 0.75)))))
-                n_new = int(round(max(n_min, min(p40 * 220.0 * 0.9, base.holes_per_panel * rng.uniform(0.65, 1.05)))))
-            elif target_band == "high":
-                q_new = max(14, min(55, int(round(q_base * rng.uniform(0.85, 1.35)))))
-                s_new = min(s_new, 2) if q_new < 20 else s_new
-                n_new = int(round(max(12000, min(n_max, base.holes_per_panel * rng.uniform(0.90, 1.25)))))
-            else:
-                q_new = max(6, min(40, int(round(q_base * rng.uniform(0.65, 1.15)))))
-                n_new = int(round(max(n_min, min(n_max, base.holes_per_panel * rng.uniform(0.80, 1.20)))))
-            n_new = max(220, n_new)
-            w_new = math.ceil(q_new / s_new)
-            wl_new = (n_new * w_new) / 220.0
-
-            if target_band == "low" and wl_new > p40:
-                continue
-            if target_band == "mid" and not (p20 < wl_new <= p80):
-                continue
-            if target_band == "high" and wl_new < p60:
-                continue
-
-            t_pass_equiv = n_new / 220.0
-            grade_new = _map_workshop_grade(base.workshop_substep, t_pass_equiv, s_new)
-            sig = ("钻孔", q_new, s_new, n_new, grade_new)
-            if sig in seen_sigs_global:
-                continue
-
-            uid = f"EXP_{sp.upper()}::{base.model_id}::{seq:03d}"
-            seq += 1
-            seen_sigs_global[sig] = sp
-            seen_uids[sp].add(uid)
-            pools[sp].append(SourceOrder(
-                source_uid=uid,
-                source_sheet=base.model_id,
-                process_type="钻孔",
-                q=q_new,
-                efficiency=220.0,
-                max_stack=s_new,
-                holes_per_panel=n_new,
-                raw_grade=grade_new,
-                stack_count=w_new,
-                processing_workload=wl_new,
-                model_id=base.model_id,
-                tier="split_isolated_model_expansion",
-                workshop_substep=base.workshop_substep,
-                priority_hint=base.priority_hint,
-            ))
-
-        if (
-            sum(x.processing_workload <= p40 for x in pools[sp]) < target_band_minimums["low"]
-            or sum(p20 < x.processing_workload <= p80 for x in pools[sp]) < target_band_minimums["mid"]
-            or sum(x.processing_workload >= p60 for x in pools[sp]) < target_band_minimums["high"]
-        ):
-            raise RuntimeError(f"failed to construct sufficiently stratified pool for {sp}")
-
-    # Strict cross-split leakage audit
-    model_sets = {sp: {x.model_id for x in lst} for sp, lst in pools.items()}
-    uid_sets = {sp: {x.source_uid for x in lst} for sp, lst in pools.items()}
-    sig_sets = {sp: {_physical_signature(x) for x in lst} for sp, lst in pools.items()}
-    shared_models = (
-        len(model_sets["train"] & model_sets["val"])
-        + len(model_sets["train"] & model_sets["test"])
-        + len(model_sets["val"] & model_sets["test"])
-    )
-    shared_uids = (
-        len(uid_sets["train"] & uid_sets["val"])
-        + len(uid_sets["train"] & uid_sets["test"])
-        + len(uid_sets["val"] & uid_sets["test"])
-    )
-    shared_sigs = (
-        len(sig_sets["train"] & sig_sets["val"])
-        + len(sig_sets["train"] & sig_sets["test"])
-        + len(sig_sets["val"] & sig_sets["test"])
-    )
-    if shared_models != 0 or shared_uids != 0 or shared_sigs != 0:
-        raise AssertionError(
-            f"leakage check failed: models={shared_models}, uids={shared_uids}, sigs={shared_sigs}"
-        )
-
-    audit = {
-        **raw_meta,
-        "empirical_quantiles": {"p20": p20, "p40": p40, "p60": p60, "p80": p80},
-        "pool_counts": {sp: len(lst) for sp, lst in pools.items()},
-        "authentic_counts_by_split": {
-            sp: sum(x.tier == "authentic_workshop" for x in lst) for sp, lst in pools.items()
-        },
-        "models_by_split": {sp: sorted(model_sets[sp]) for sp in ("train", "val", "test")},
-        "grade_counts_by_split": {
-            sp: dict(sorted(Counter(x.raw_grade for x in lst).items()))
-            for sp, lst in pools.items()
-        },
-        "cross_split_shared_models": shared_models,
-        "cross_split_shared_source_uids": shared_uids,
-        "cross_split_shared_physical_tuples": shared_sigs,
-    }
-    return pools, (p20, p40, p60, p80), audit
-
-
-def _load_split_isolated_pools(source_path: Path) -> List[SourceOrder]:
-    workbook = openpyxl.load_workbook(source_path, read_only=True, data_only=True)
-    records: List[SourceOrder] = []
-    try:
-        for worksheet in workbook.worksheets:
-            if not worksheet.title.lower().startswith("sheet"):
-                continue
-            for row in list(worksheet.iter_rows(values_only=True))[1:]:
-                if not row or row[0] in (None, ""):
-                    continue
-                q = int(float(row[2]))
-                efficiency = float(row[3])
-                max_stack = int(float(row[4]))
-                holes_per_panel = int(float(row[5]))
-                stack_count = math.ceil(q / max_stack)
-                if len(row) > 7 and row[7] not in (None, "") and int(float(row[7])) != stack_count:
-                    raise ValueError(
-                        f"source D1 mismatch at {worksheet.title}::{row[0]}: "
-                        f"{row[7]} != ceil({q}/{max_stack})"
-                    )
-                records.append(SourceOrder(
-                    source_uid=f"{worksheet.title}::{row[0]}",
-                    source_sheet=worksheet.title,
-                    process_type=str(row[1]).strip(),
-                    q=q,
-                    efficiency=efficiency,
-                    max_stack=max_stack,
-                    holes_per_panel=holes_per_panel,
-                    raw_grade=str(row[6]).strip(),
-                    stack_count=stack_count,
-                    processing_workload=(holes_per_panel * stack_count) / efficiency,
-                ))
-    finally:
-        workbook.close()
-    if len(records) < 100:
-        raise ValueError(f"source workbook has too few eligible orders: {len(records)}")
-    return records
-
-
-def _load_source_orders(source_path: Path) -> List[SourceOrder]:
-    """Compatibility helper returning a flat list of unique source orders."""
-    pools, _, _ = _load_split_isolated_pools(source_path)
-    combined: List[SourceOrder] = []
-    seen = set()
-    for sp in ("train", "val", "test"):
-        for item in pools[sp]:
-            if item.source_uid not in seen:
-                seen.add(item.source_uid)
-                combined.append(item)
-    return combined
 
 
 def _weighted_priority(

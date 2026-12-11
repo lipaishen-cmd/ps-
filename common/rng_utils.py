@@ -5,8 +5,6 @@ from __future__ import annotations
 import random
 from typing import Any, Dict, Optional
 
-import torch
-
 
 def seed_everything(seed: int) -> None:
     """Seed Python, NumPy (if installed), PyTorch CPU, and CUDA RNGs."""
@@ -17,9 +15,14 @@ def seed_everything(seed: int) -> None:
         np.random.seed(seed)
     except ImportError:
         pass
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
 
 
 def capture_rng_state() -> Dict[str, Any]:
@@ -31,11 +34,23 @@ def capture_rng_state() -> Dict[str, Any]:
         numpy_rng = np.random.get_state()
     except ImportError:
         pass
-    cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    torch_rng = None
+    cuda_rng = None
+    try:
+        import torch
+
+        torch_rng = torch.get_rng_state().detach().cpu()
+        cuda_rng = (
+            [state.detach().cpu() for state in torch.cuda.get_rng_state_all()]
+            if torch.cuda.is_available()
+            else None
+        )
+    except ImportError:
+        pass
     return {
         "python_rng": random.getstate(),
         "numpy_rng": numpy_rng,
-        "torch_rng": torch.get_rng_state(),
+        "torch_rng": torch_rng,
         "cuda_rng": cuda_rng,
     }
 
@@ -54,14 +69,20 @@ def restore_rng_state(state: Optional[Dict[str, Any]]) -> None:
         except ImportError:
             pass
     torch_rng = state.get("torch_rng")
-    if torch_rng is not None:
-        if isinstance(torch_rng, torch.Tensor):
-            torch_rng = torch_rng.detach().cpu().to(dtype=torch.uint8)
-        torch.set_rng_state(torch_rng)
     cuda_rng = state.get("cuda_rng")
-    if cuda_rng is not None and torch.cuda.is_available():
-        normalized = [
-            s.detach().cpu().to(dtype=torch.uint8) if isinstance(s, torch.Tensor) else s
-            for s in cuda_rng
-        ]
-        torch.cuda.set_rng_state_all(normalized)
+    if torch_rng is not None or cuda_rng is not None:
+        try:
+            import torch
+
+            if torch_rng is not None:
+                if isinstance(torch_rng, torch.Tensor):
+                    torch_rng = torch_rng.detach().cpu().to(dtype=torch.uint8)
+                torch.set_rng_state(torch_rng)
+            if cuda_rng is not None and torch.cuda.is_available():
+                normalized = [
+                    s.detach().cpu().to(dtype=torch.uint8) if isinstance(s, torch.Tensor) else s
+                    for s in cuda_rng
+                ]
+                torch.cuda.set_rng_state_all(normalized)
+        except ImportError:
+            pass

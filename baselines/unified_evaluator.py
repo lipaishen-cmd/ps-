@@ -13,7 +13,7 @@ import json
 import sys
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 _THIS_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = _THIS_DIR.parent
@@ -21,6 +21,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from baseline_statistics import aggregate_reports, parse_seed_spec
+from common.io_utils import parse_bool as _as_bool
 from configs.experiment_protocol import FORMAL_SEED_SPEC
 
 
@@ -33,32 +34,23 @@ METHOD_FAMILIES: Dict[str, tuple[str, ...]] = {
 }
 
 KNOWN_METHODS = frozenset(method for methods in METHOD_FAMILIES.values() for method in methods)
+METHOD_ALIASES: Dict[str, str] = {}
 REQUIRED_COLUMNS = ("method_id", "seed", "split", "scenario", "completed", "final_cmax")
 
 
 def canonical_method(value: Any) -> str:
-    method = str(value).strip().upper()
+    key = str(value).strip().upper()
+    method = METHOD_ALIASES.get(key, key)
     if method not in KNOWN_METHODS:
         raise ValueError(f"未知 method_id={value!r}；允许值为 {sorted(KNOWN_METHODS)}")
     return method
-
-
-def _as_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "y"}:
-        return True
-    if text in {"0", "false", "no", "n", ""}:
-        return False
-    raise ValueError(f"无法解析布尔值 {value!r}")
 
 
 def _normalise_record(row: Mapping[str, Any], source: Path) -> Dict[str, Any]:
     missing = [name for name in REQUIRED_COLUMNS if name not in row]
     if missing:
         raise ValueError(f"{source} 缺少字段 {missing}")
-    completed = _as_bool(row["completed"])
+    completed = _as_bool(row["completed"], allow_empty_false=True)
     raw_cmax = row.get("final_cmax")
     final_cmax = None if raw_cmax in (None, "", "null", "None") else float(raw_cmax)
     if completed and final_cmax is None:

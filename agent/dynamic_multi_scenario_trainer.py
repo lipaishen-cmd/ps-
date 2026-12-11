@@ -15,28 +15,23 @@ dynamic_multi_scenario_trainer.py
 from __future__ import annotations
 
 import argparse
-import atexit
-import copy
-import hashlib
 import json
 import math
 import os
 import random
 import sys
-import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT_DIR = os.path.abspath(os.path.join(_THIS_DIR, ".."))
 _ENVIRONMENT_DIR = os.path.join(_ROOT_DIR, "environment")
 _ACTIVE_DATASET_POINTER = os.path.join(_ROOT_DIR, "data", "active_experiment_package.json")
-_TRAIN_PROCESS_LOCK = os.path.join(_ROOT_DIR, ".dynamic_multi_scenario_trainer.lock")
-_TRAIN_PROCESS_LOCK_HANDLES: Dict[str, Any] = {}
-_LOCK_ATEXIT_REGISTERED = False
 for _p in (_THIS_DIR, _ENVIRONMENT_DIR, _ROOT_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from common.io_utils import write_json_atomic
+from common.rng_utils import capture_rng_state, restore_rng_state, seed_everything
 from configs.experiment_protocol import DEFAULT_FORMAL_SEED, FORMAL_SEEDS
 from partition_template_generator import (
     DEFAULT_TEMPLATE_MODE,
@@ -49,15 +44,7 @@ from scope_selector import (
     VALID_SCOPE_MODES,
 )
 
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None
-
 from checkpoint_io import (
-    _LOCK_ATEXIT_REGISTERED,
-    _TRAIN_PROCESS_LOCK,
-    _TRAIN_PROCESS_LOCK_HANDLES,
     _acquire_single_training_process_lock,
     _release_all_training_process_locks,
 )
@@ -65,23 +52,20 @@ from curriculum import (
     ProgressiveCurriculumSampler,
     compute_stage_only_lr_multiplier,
     compute_stage_only_quotas,
+    compute_transition_lr_multiplier,
 )
 from dataset_contract import (
     STAGE_VALIDATION_FILENAMES,
     _CHECKPOINT_SELECTION_EPS,
-    _DATASET_LEDGER_SPLIT_FIELDS,
     _is_validation_metrics_better,
     _scenario_scale_rank_key,
     _sha256_file,
-    build_decoded_dataset_ledger,
     compute_stage_only_bounds,
     is_stage_validation_candidate_better,
     load_active_dataset_contract,
     resolve_trainer_identity,
     stage_validation_protocol,
     summarize_stage_validation_selection,
-    validate_dataset_ledger_integrity,
-    validate_dataset_manifest_integrity,
 )
 
 import torch
@@ -104,10 +88,7 @@ from dynamic_event_manager import (
     INITIAL_SOLUTION_DISPATCH_RULE,
 )
 from dynamic_validator import load_dynamic_orders_and_events
-from graph_builder import GRAPH_SCHEMA_VERSION
 from hppo_trainer import (
-    DUAL_ACTOR_LR_CONTRACT_VERSION,
-    DUAL_ACTOR_SEMANTICS_VERSION,
     FORMAL_DYNAMIC_C_ENT,
     FORMAL_DYNAMIC_LR,
     FORMAL_DYNAMIC_PLACEMENT_LR,
@@ -115,8 +96,15 @@ from hppo_trainer import (
     FORMAL_DYNAMIC_REWARD_SCALE,
     HPPOTrainer,
 )
-from reward import REWARD_CONTRACT_VERSION
-from template_encoding import TEMPLATE_ENCODING_VERSION
+
+__all__ = [
+    "DynamicMultiScenarioTrainer",
+    "_acquire_single_training_process_lock",
+    "_release_all_training_process_locks",
+    "load_active_dataset_contract",
+    "STAGE_VALIDATION_FILENAMES",
+    "main",
+]
 
 class DynamicMultiScenarioTrainer:
     """多场景 HPPO 联合训练驱动器"""
@@ -149,15 +137,7 @@ class DynamicMultiScenarioTrainer:
         seed: Optional[int] = None,
     ):
         if seed is not None:
-            random.seed(int(seed))
-            try:
-                import numpy as np
-                np.random.seed(int(seed))
-            except ImportError:
-                pass
-            torch.manual_seed(int(seed))
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(int(seed))
+            seed_everything(int(seed))
         self.init_seed = int(seed) if seed is not None else None
         if template_mode not in VALID_TEMPLATE_MODES:
             raise ValueError(
@@ -331,47 +311,6 @@ class DynamicMultiScenarioTrainer:
                 for path, record in zip(files, records)
             }
         return files
-
-    @staticmethod
-    def _capture_rng_snapshot() -> Dict[str, Any]:
-        cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-        try:
-            import numpy as np
-            numpy_rng = np.random.get_state()
-        except ImportError:
-            numpy_rng = None
-        return {
-            "python_rng": random.getstate(),
-            "numpy_rng": numpy_rng,
-            "torch_rng": torch.get_rng_state().detach().cpu(),
-            "cuda_rng": [state.detach().cpu() for state in cuda_rng] if cuda_rng is not None else None,
-        }
-
-    @staticmethod
-    def _restore_rng_snapshot(snapshot: Optional[Dict[str, Any]]) -> None:
-        if not snapshot:
-            return
-        if snapshot.get("python_rng") is not None:
-            random.setstate(snapshot["python_rng"])
-        if snapshot.get("numpy_rng") is not None:
-            try:
-                import numpy as np
-                np.random.set_state(snapshot["numpy_rng"])
-            except ImportError:
-                pass
-        if snapshot.get("torch_rng") is not None:
-            torch_rng = snapshot["torch_rng"]
-            if isinstance(torch_rng, torch.Tensor):
-                torch_rng = torch_rng.detach().cpu().to(dtype=torch.uint8)
-            torch.set_rng_state(torch_rng)
-        if snapshot.get("cuda_rng") is not None and torch.cuda.is_available():
-            cuda_rng = [
-                state.detach().cpu().to(dtype=torch.uint8)
-                if isinstance(state, torch.Tensor)
-                else state
-                for state in snapshot["cuda_rng"]
-            ]
-            torch.cuda.set_rng_state_all(cuda_rng)
 
     def validate_resume_log(
         self,
@@ -603,6 +542,57 @@ class DynamicMultiScenarioTrainer:
             "selection_summary": selection_summary,
         }
 
+    @staticmethod
+    def _write_tb_episode_scalars(writer: Any, ep: int, record: Dict[str, Any], trainer: Any = None, cur_lr_mult: Optional[float] = None) -> None:
+        if "final_cmax" in record:
+            writer.add_scalar("Train/Makespan_Cmax", record["final_cmax"], ep)
+        if "mean_reward" in record:
+            writer.add_scalar("Train/Mean_Reward", record["mean_reward"], ep)
+        if cur_lr_mult is not None and trainer is not None:
+            writer.add_scalar("Train/LR_Multiplier", cur_lr_mult, ep)
+            writer.add_scalar("Train/Manager_LR", trainer.lr * cur_lr_mult, ep)
+            writer.add_scalar("Train/Worker_LR", trainer.worker_lr * cur_lr_mult, ep)
+        if "trainable_events" in record:
+            writer.add_scalar("Train/Trainable_Events", record["trainable_events"], ep)
+        if "committed_events" in record:
+            writer.add_scalar("Train/Committed_Events", record["committed_events"], ep)
+        if "mean_scope_ratio" in record:
+            writer.add_scalar("Train/Mean_Scope_Ratio", record["mean_scope_ratio"], ep)
+        loss_h = record.get("loss", {})
+        if loss_h and bool(record.get("ppo_updated", True)):
+            for key, tag, default in (
+                ("total_loss", "Train/Total_Loss", 0.0),
+                ("m_policy_loss", "Train/Manager_Policy_Loss", 0.0),
+                ("m_val_loss", "Train/Manager_Value_Loss", 0.0),
+                ("w_policy_loss", "Train/Worker_Policy_Loss", 0.0),
+                ("w_val_loss", "Train/Worker_Value_Loss", 0.0),
+                ("m_clip_fraction", "Train/Manager_Clip_Fraction", 0.0),
+                ("w_clip_fraction", "Train/Worker_Clip_Fraction", 0.0),
+                ("m_approx_kl", "Train/Manager_Approx_KL", 0.0),
+                ("w_approx_kl", "Train/Worker_Approx_KL", 0.0),
+                ("m_ratio_mean", "Train/Manager_Ratio_Mean", 1.0),
+                ("w_ratio_mean", "Train/Worker_Ratio_Mean", 1.0),
+                ("grad_norm", "Train/Grad_Norm", 0.0),
+                ("kl_early_stopped", "Train/KL_Early_Stopped", 0.0),
+                ("ppo_epochs_completed", "Train/PPO_Epochs_Completed", 4.0),
+            ):
+                if key in loss_h:
+                    writer.add_scalar(tag, float(loss_h.get(key, default)), ep)
+            if "c_ent" in loss_h:
+                writer.add_scalar("Train/Entropy_Coeff", float(loss_h.get("c_ent", 0.0)), ep)
+            elif trainer is not None:
+                writer.add_scalar("Train/Entropy_Coeff", float(trainer.c_ent), ep)
+
+    @staticmethod
+    def _write_tb_val_scalars(writer: Any, ep: int, val_record: Dict[str, Any], include_alias: bool = False) -> None:
+        if "mean_actor_cmax" in val_record:
+            writer.add_scalar("Val/Actor_Makespan_Cmax", val_record["mean_actor_cmax"], ep)
+        if "autonomous_feasibility_rate" in val_record:
+            pct = val_record["autonomous_feasibility_rate"] * 100.0
+            writer.add_scalar("Val/Autonomous_Feasibility_Rate_Percent", pct, ep)
+            if include_alias:
+                writer.add_scalar("Val/Autonomous_Feasibility_Percent", pct, ep)
+
     def train(
         self,
         total_episodes: Optional[int] = None,
@@ -620,18 +610,10 @@ class DynamicMultiScenarioTrainer:
 
         支持课程/轮询调度、逐轮日志落盘、pause.flag 暂停保存、断点续训与最优检查点筛选。
         """
-        random.seed(seed)
-        try:
-            import numpy as np
-            np.random.seed(seed)
-        except ImportError:
-            pass
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
+        seed_everything(seed)
         rng = random.Random(seed)
         if resume and getattr(self, "checkpoint_payload", None):
-            self._restore_rng_snapshot(self.checkpoint_payload)
+            restore_rng_state(self.checkpoint_payload)
 
         n_scenes = len(self.train_files)
         if total_episodes is None or total_episodes <= 0:
@@ -647,7 +629,7 @@ class DynamicMultiScenarioTrainer:
         val_history: List[Dict[str, Any]] = []
         start_episode = 1
         last_committed_ep = 0
-        last_committed_rng = self._capture_rng_snapshot()
+        last_committed_rng = capture_rng_state()
         last_committed_sampler_rng = None
         resumed_extra_train_file: Optional[str] = None
         manifest_path = os.path.abspath(self.dataset_contract["resolved_manifest_path"])
@@ -700,7 +682,6 @@ class DynamicMultiScenarioTrainer:
                 best_worst_val_cmax = float("inf") if raw_best_worst is None else float(raw_best_worst)
                 raw_best_std = past_report.get("best_std_val_cmax")
                 best_std_val_cmax = float("inf") if raw_best_std is None else float(raw_best_std)
-                selection_switch = past_report.get("model_selection_switch")
                 raw_committed_sampler = past_report.get("last_committed_curriculum_sampler_rng")
                 if history:
                     log_episode = int(history[-1]["episode"])
@@ -726,7 +707,7 @@ class DynamicMultiScenarioTrainer:
                         if raw_ckpt_std is not None:
                             best_std_val_cmax = float(raw_ckpt_std)
                         last_committed_ep = checkpoint_episode
-                        last_committed_rng = self._capture_rng_snapshot()
+                        last_committed_rng = capture_rng_state()
                         resumed_extra_train_file = ckpt_payload.get("train_file")
                         start_episode = checkpoint_episode + 1
                         print(
@@ -779,7 +760,7 @@ class DynamicMultiScenarioTrainer:
                                         best_std_val_cmax = float(vh_std) if vh_std is not None and math.isfinite(float(vh_std)) else float("inf")
                             committed_rng = ckpt_payload.get("committed_rng")
                             if isinstance(committed_rng, dict) and int(ckpt_payload.get("last_committed_ep", -1)) == last_committed_ep:
-                                self._restore_rng_snapshot(committed_rng)
+                                restore_rng_state(committed_rng)
                                 last_committed_rng = committed_rng
                             if raw_committed_sampler is not None:
                                 last_committed_sampler_rng = raw_committed_sampler
@@ -790,7 +771,7 @@ class DynamicMultiScenarioTrainer:
                             )
                         else:
                             last_committed_ep = log_episode
-                            last_committed_rng = self._capture_rng_snapshot()
+                            last_committed_rng = capture_rng_state()
                             if past_report.get("curriculum_sampler_rng") is not None:
                                 last_committed_sampler_rng = past_report.get("curriculum_sampler_rng")
                             start_episode = max(log_episode, checkpoint_episode) + 1
@@ -873,63 +854,15 @@ class DynamicMultiScenarioTrainer:
             if SummaryWriter is not None:
                 writer = SummaryWriter(log_dir=run_dir)
                 print(f"TensorBoard 实时监控已就绪，统一日志目录: {run_dir}")
-                # 新建子目录且存在历史日志时回填历史指标
+                # 新建子目录且存在已有日志时回填曲线
                 if resume and history and not has_existing_events:
-                    print(f"  >>> [TensorBoard] 正在快速同步回填历史 {len(history)} 轮训练曲线与 {len(val_history)} 轮评估曲线...")
+                    print(f"  >>> [TensorBoard] 正在快速同步回填 {len(history)} 轮训练曲线与 {len(val_history)} 轮评估曲线...")
                     for h in history:
-                        h_ep = h.get("episode", 0)
-                        if "final_cmax" in h:
-                            writer.add_scalar("Train/Makespan_Cmax", h["final_cmax"], h_ep)
-                        if "mean_reward" in h:
-                            writer.add_scalar("Train/Mean_Reward", h["mean_reward"], h_ep)
-                        if "trainable_events" in h:
-                            writer.add_scalar("Train/Trainable_Events", h["trainable_events"], h_ep)
-                        if "committed_events" in h:
-                            writer.add_scalar("Train/Committed_Events", h["committed_events"], h_ep)
-                        loss_h = h.get("loss", {})
-                        if loss_h and bool(h.get("ppo_updated", True)):
-                            if "total_loss" in loss_h:
-                                writer.add_scalar("Train/Total_Loss", loss_h.get("total_loss", 0.0), h_ep)
-                            if "m_policy_loss" in loss_h:
-                                writer.add_scalar("Train/Manager_Policy_Loss", loss_h.get("m_policy_loss", 0.0), h_ep)
-                            if "m_val_loss" in loss_h:
-                                writer.add_scalar("Train/Manager_Value_Loss", loss_h.get("m_val_loss", 0.0), h_ep)
-                            if "w_policy_loss" in loss_h:
-                                writer.add_scalar("Train/Worker_Policy_Loss", loss_h.get("w_policy_loss", 0.0), h_ep)
-                            if "w_val_loss" in loss_h:
-                                writer.add_scalar("Train/Worker_Value_Loss", loss_h.get("w_val_loss", 0.0), h_ep)
-                            if "m_clip_fraction" in loss_h:
-                                writer.add_scalar("Train/Manager_Clip_Fraction", loss_h.get("m_clip_fraction", 0.0), h_ep)
-                            if "w_clip_fraction" in loss_h:
-                                writer.add_scalar("Train/Worker_Clip_Fraction", loss_h.get("w_clip_fraction", 0.0), h_ep)
-                            if "m_approx_kl" in loss_h:
-                                writer.add_scalar("Train/Manager_Approx_KL", loss_h.get("m_approx_kl", 0.0), h_ep)
-                            if "w_approx_kl" in loss_h:
-                                writer.add_scalar("Train/Worker_Approx_KL", loss_h.get("w_approx_kl", 0.0), h_ep)
-                            if "m_ratio_mean" in loss_h:
-                                writer.add_scalar("Train/Manager_Ratio_Mean", loss_h.get("m_ratio_mean", 1.0), h_ep)
-                            if "w_ratio_mean" in loss_h:
-                                writer.add_scalar("Train/Worker_Ratio_Mean", loss_h.get("w_ratio_mean", 1.0), h_ep)
-                            if "grad_norm" in loss_h:
-                                writer.add_scalar("Train/Grad_Norm", loss_h.get("grad_norm", 0.0), h_ep)
-                            if "c_ent" in loss_h:
-                                writer.add_scalar("Train/Entropy_Coeff", float(loss_h.get("c_ent", 0.0)), h_ep)
-                            if "kl_early_stopped" in loss_h:
-                                writer.add_scalar("Train/KL_Early_Stopped", float(loss_h.get("kl_early_stopped", 0.0)), h_ep)
-                            if "ppo_epochs_completed" in loss_h:
-                                writer.add_scalar("Train/PPO_Epochs_Completed", float(loss_h.get("ppo_epochs_completed", 4.0)), h_ep)
+                        self._write_tb_episode_scalars(writer, h.get("episode", 0), h)
                     for vh in val_history:
-                        vh_ep = vh.get("episode", 0)
-                        if "mean_actor_cmax" in vh:
-                            writer.add_scalar("Val/Actor_Makespan_Cmax", vh["mean_actor_cmax"], vh_ep)
-                        if "autonomous_feasibility_rate" in vh:
-                            writer.add_scalar(
-                                "Val/Autonomous_Feasibility_Rate_Percent",
-                                vh["autonomous_feasibility_rate"] * 100.0,
-                                vh_ep,
-                            )
+                        self._write_tb_val_scalars(writer, vh.get("episode", 0), vh, include_alias=False)
                     writer.flush()
-                    print("  >>> [TensorBoard] 历史全量曲线同步完成！")
+                    print("  >>> [TensorBoard] 全量曲线同步完成！")
             else:
                 print("未检测到 torch.utils.tensorboard，跳过 TensorBoard 写入。")
 
@@ -967,7 +900,7 @@ class DynamicMultiScenarioTrainer:
                 "scope_mode": self.scope_mode,
                 "scope_selector_version": SCOPE_SELECTOR_VERSION,
                 "seed": int(seed),
-                # 实验复现绑定：B 规则、Manifest 版本及源输入哈希必须和
+                # 实验复现绑定：数据集契约、Manifest 版本及源输入哈希必须和
                 # 每一份逐轮日志一起落盘，不能仅由目录名称或人工说明推断。
                 "dataset_contract_version": self.dataset_contract["contract_version"],
                 "dataset_manifest_version": self.dataset_contract["manifest_version"],
@@ -998,24 +931,14 @@ class DynamicMultiScenarioTrainer:
                 "best_val_cmax": best_val_cmax if math.isfinite(best_val_cmax) else None,
                 "best_worst_val_cmax": best_worst_val_cmax if math.isfinite(best_worst_val_cmax) else None,
                 "best_std_val_cmax": best_std_val_cmax if math.isfinite(best_std_val_cmax) else None,
-                                "reward_scale": self.reward_scale,
+                "reward_scale": self.reward_scale,
                 "checkpoint_out": checkpoint_out,
                 "latest_checkpoint_out": latest_checkpoint_out,
                 "training_history": history,
                 "validation_history": val_history,
             }
-            tmp_path = log_out_abs + ".tmp"
             try:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(report_data, f, ensure_ascii=False, indent=2)
-                if os.path.exists(log_out_abs):
-                    try:
-                        os.replace(tmp_path, log_out_abs)
-                    except OSError:
-                        with open(log_out_abs, "w", encoding="utf-8") as f:
-                            json.dump(report_data, f, ensure_ascii=False, indent=2)
-                else:
-                    os.rename(tmp_path, log_out_abs)
+                write_json_atomic(log_out_abs, report_data, allow_nan=True)
             except Exception as exc:
                 print(f"[警告] 实时日志落盘波动: {exc}")
 
@@ -1084,9 +1007,7 @@ class DynamicMultiScenarioTrainer:
                     if hasattr(self.trainer, "set_lr_multiplier"):
                         self.trainer.set_lr_multiplier(cur_lr_mult)
 
-                    # 只有真正执行 PPO 更新的 episode 才保存 loss。以前把
-                    # last_loss_dict 复制到每一个累积 episode，造成价值损失和
-                    # KL 曲线被重复点伪造为连续训练信号。
+                    # 仅在执行 PPO 更新的 episode 记录 loss，避免重复写入上一次更新指标。
                     loss_dict = self.trainer.update_policies()
                     ppo_updated = bool(loss_dict)
                     if ppo_updated:
@@ -1094,7 +1015,7 @@ class DynamicMultiScenarioTrainer:
                     scenarios_in_batch = 0
                     self.trainer.step_entropy_anneal()
                     last_committed_ep = ep
-                    last_committed_rng = self._capture_rng_snapshot()
+                    last_committed_rng = capture_rng_state()
                     if self.curriculum_sampler is not None:
                         st = self.curriculum_sampler.rng.getstate()
                         last_committed_sampler_rng = [st[0], list(st[1]), st[2]]
@@ -1137,32 +1058,8 @@ class DynamicMultiScenarioTrainer:
                 }
                 history.append(ep_record)
 
-                # 记录 TensorBoard 训练指标并即刻 flush
                 if writer is not None:
-                    writer.add_scalar("Train/Makespan_Cmax", manager.current_solution.makespan, ep)
-                    writer.add_scalar("Train/Mean_Reward", mean_ep_reward, ep)
-                    writer.add_scalar("Train/LR_Multiplier", cur_lr_mult, ep)
-                    writer.add_scalar("Train/Manager_LR", self.trainer.lr * cur_lr_mult, ep)
-                    writer.add_scalar("Train/Worker_LR", self.trainer.worker_lr * cur_lr_mult, ep)
-                    if ppo_updated:
-                        writer.add_scalar("Train/Total_Loss", loss_dict.get("total_loss", 0.0), ep)
-                        writer.add_scalar("Train/Manager_Policy_Loss", loss_dict.get("m_policy_loss", 0.0), ep)
-                        writer.add_scalar("Train/Manager_Value_Loss", loss_dict.get("m_val_loss", 0.0), ep)
-                        writer.add_scalar("Train/Worker_Policy_Loss", loss_dict.get("w_policy_loss", 0.0), ep)
-                        writer.add_scalar("Train/Worker_Value_Loss", loss_dict.get("w_val_loss", 0.0), ep)
-                        writer.add_scalar("Train/Manager_Clip_Fraction", loss_dict.get("m_clip_fraction", 0.0), ep)
-                        writer.add_scalar("Train/Worker_Clip_Fraction", loss_dict.get("w_clip_fraction", 0.0), ep)
-                        writer.add_scalar("Train/Manager_Approx_KL", loss_dict.get("m_approx_kl", 0.0), ep)
-                        writer.add_scalar("Train/Worker_Approx_KL", loss_dict.get("w_approx_kl", 0.0), ep)
-                        writer.add_scalar("Train/Manager_Ratio_Mean", loss_dict.get("m_ratio_mean", 1.0), ep)
-                        writer.add_scalar("Train/Worker_Ratio_Mean", loss_dict.get("w_ratio_mean", 1.0), ep)
-                        writer.add_scalar("Train/Grad_Norm", loss_dict.get("grad_norm", 0.0), ep)
-                        writer.add_scalar("Train/Entropy_Coeff", float(self.trainer.c_ent), ep)
-                        writer.add_scalar("Train/KL_Early_Stopped", float(loss_dict.get("kl_early_stopped", 0.0)), ep)
-                        writer.add_scalar("Train/PPO_Epochs_Completed", float(loss_dict.get("ppo_epochs_completed", 4.0)), ep)
-                    writer.add_scalar("Train/Trainable_Events", trainable_count, ep)
-                    writer.add_scalar("Train/Committed_Events", committed_count, ep)
-                    writer.add_scalar("Train/Mean_Scope_Ratio", mean_ep_scope_ratio, ep)
+                    self._write_tb_episode_scalars(writer, ep, ep_record, trainer=self.trainer, cur_lr_mult=cur_lr_mult)
                     writer.flush()
 
                 if ep % max(1, eval_interval // 2) == 0 or ep == total_episodes or should_update:
@@ -1212,9 +1109,7 @@ class DynamicMultiScenarioTrainer:
                         print("      阶梯算例明细: " + " | ".join(sc_infos))
 
                     if writer is not None:
-                        writer.add_scalar("Val/Actor_Makespan_Cmax", val_res["mean_actor_cmax"], ep)
-                        writer.add_scalar("Val/Autonomous_Feasibility_Rate_Percent", val_res["autonomous_feasibility_rate"] * 100.0, ep)
-                        writer.add_scalar("Val/Autonomous_Feasibility_Percent", val_res["autonomous_feasibility_rate"] * 100.0, ep)
+                        self._write_tb_val_scalars(writer, ep, val_res, include_alias=True)
                         writer.flush()
 
                     # 选模规则：先比自主可行率，可行率相同时按验证集平均 Cmax 最优排序。
@@ -1366,7 +1261,7 @@ class DynamicMultiScenarioTrainer:
         }
 
 
-def main():
+def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="PCB 多场景动态调度 HPPO 训练驱动器")
     parser.add_argument(
         "--dataset-dir",
@@ -1375,7 +1270,7 @@ def main():
     )
     parser.add_argument("--sheet", default="Sheet1", help="目标实例工作表名，如 Sheet1")
     parser.add_argument("--episodes", type=int, default=None, help="仅用于单算例调试；独立 Stage 训练始终采用每组 1800 轮循环预设配额（s1..s6 依次循环，每轮循环更新一次 PPO）")
-    parser.add_argument("--episodes-per-scenario", "--episodes-per-order", dest="episodes_per_scenario", type=int, default=300, help="每个订单/算例的平均训练轮数（默认 300 轮）")
+    parser.add_argument("--episodes-per-scenario", dest="episodes_per_scenario", type=int, default=300, help="每个订单/算例的平均训练轮数（默认 300 轮）")
     parser.add_argument("--base-quota", type=int, default=300, help="每个算例的目标配额（默认 300 轮，6 算例共 1800 轮）")
     parser.add_argument("--step-quota", type=int, default=0, help="算例难度递增步长（循环模式默认 0）")
     parser.add_argument("--c-ent", type=float, default=FORMAL_DYNAMIC_C_ENT, help=f"{FORMAL_DYNAMIC_PROTOCOL_VERSION} 动作熵探索奖励初始系数（默认 {FORMAL_DYNAMIC_C_ENT}）")
@@ -1389,7 +1284,7 @@ def main():
     parser.add_argument("--max-kl", type=float, default=0.15, help="PPO KL Early-Stopping 阈值（默认 0.15 杜绝策略发散）")
     parser.add_argument("--target-kl", type=float, default=0.05, help="PPO Target KL divergence")
     _DEFAULT_EXP_DIR = os.path.join(_ROOT_DIR, "result")
-    parser.add_argument("--checkpoint-in", help="仅保留给单算例调试；独立 Stage 禁止外部初始权重")
+    parser.add_argument("--checkpoint-in", help="单算例调试用初始权重；独立 Stage 禁止外部初始权重")
     parser.add_argument("--checkpoint-out", default=None, help="最优 Checkpoint 导出路径；Stage 模式默认写入 result/主算法/stageN/seed_S/")
     parser.add_argument("--latest-checkpoint-out", default=None, help="同 Stage 中断续训的最新断点路径")
     parser.add_argument("--log-out", default=None, help="实时训练报告 JSON 导出路径")
@@ -1521,56 +1416,17 @@ def main():
                 raise FileNotFoundError(
                     f"续训需要成对文件：log={has_log}, latest_checkpoint={has_latest}"
                 )
-            with open(log_file_abs, "r", encoding="utf-8") as f:
-                saved_log = json.load(f)
-            saved_template_mode = saved_log.get("template_mode", DEFAULT_TEMPLATE_MODE)
-            if saved_template_mode != trainer_driver.template_mode:
-                raise RuntimeError(
-                    f"模板生成模式与日志不一致（saved={saved_template_mode!r}, active={trainer_driver.template_mode!r}）；"
-                    "禁止混用不同动作空间模式的断点与日志。"
-                )
-            saved_scope_mode = saved_log.get("scope_mode", DEFAULT_SCOPE_MODE)
-            if saved_scope_mode != trainer_driver.scope_mode:
-                raise RuntimeError(
-                    f"受影响域模式与日志不一致（saved={saved_scope_mode!r}, active={trainer_driver.scope_mode!r}）；"
-                    "禁止混用不同受影响域模式的断点与日志。"
-                )
-            # 三个独立 Stage 都采用固定两场景选模；历史旧协议
-            # 日志不得与当前协议混用。断点还必须属于当前 Stage。
-            if trainer_driver.stage_only is not None:
-                saved_protocol = saved_log.get("model_selection_protocol")
-                if saved_protocol != trainer_driver.model_selection_protocol:
-                    raise RuntimeError(
-                        f"Stage {trainer_driver.stage_only} 日志的验证选模协议不一致"
-                        f"（saved={saved_protocol!r}，当前要求={trainer_driver.model_selection_protocol!r}）。"
-                    )
-                if saved_log.get("stage_only") != trainer_driver.stage_only:
-                    raise RuntimeError(
-                        f"断点日志属于 Stage {saved_log.get('stage_only')!r}，"
-                        f"不能用于独立 Stage {trainer_driver.stage_only}。"
-                    )
-                saved_val_files = list(saved_log.get("model_selection_val_files", []))
-                if saved_val_files != trainer_driver.model_selection_val_files:
-                    raise RuntimeError(
-                        f"Stage {trainer_driver.stage_only} 验证文件与日志不一致："
-                        f"log={saved_val_files}, active={trainer_driver.model_selection_val_files}"
-                    )
-            history_len = len(saved_log.get("training_history", []))
-            completed_ep = int(saved_log.get("current_episode", history_len))
-            if not (0 < completed_ep < effective_total_episodes):
-                raise RuntimeError(
-                    f"日志轮数 {completed_ep} 不在可续训区间 "
-                    f"1..{effective_total_episodes - 1}"
-                )
             ckpt_in = default_latest
             was_auto_resume = auto_resume and not args.resume
             payload = trainer_driver.trainer.load_checkpoint(ckpt_in, load_optimizer=True, restore_rng=True)
+            saved_log = trainer_driver.validate_resume_log(
+                log_file_abs,
+                total_episodes=effective_total_episodes,
+                checkpoint_payload=payload,
+            )
+            history_len = len(saved_log.get("training_history", []))
+            completed_ep = int(saved_log.get("current_episode", history_len))
             checkpoint_ep = int(payload.get("episode", completed_ep))
-            if checkpoint_ep < completed_ep or checkpoint_ep > completed_ep + 1:
-                raise RuntimeError(
-                    "断点与日志轮数不一致："
-                    f"checkpoint Episode={checkpoint_ep}, log Episode={completed_ep}"
-                )
             trainer_driver.checkpoint_payload = payload
             args.resume = True
             mode_label = "自动续训" if was_auto_resume else "续训"

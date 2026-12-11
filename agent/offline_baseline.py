@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import copy
-from typing import Optional
+from typing import Callable, List, Optional, Tuple
 
 from data_models import Batch, Solution, allocate_uid
 from decoder import full_decode
+from dynamic_event_manager import DynamicRescheduleContext, InfeasibleHeuristicError
 from partition_template_generator import DEFAULT_TEMPLATE_MODE, generate_partition_templates
 from solution_lifecycle import normalize_solution
-from time_model import processing_time, setup_time
 
 def build_independent_baseline_candidate(
-manager,
+    manager,
     context: Optional[DynamicRescheduleContext] = None,
     max_templates: int = 16,
     template_mode: str = DEFAULT_TEMPLATE_MODE,
@@ -90,7 +90,7 @@ manager,
                 f"订单 {order.order_id} 在可用机台主轴容量约束下没有合法的拆批模板。"
             )
 
-        # 按规范 4.1 字典序：子批数升序, 首批容量降序, 模板内容字典序
+        # 字典序：子批数升序, 首批容量降序, 模板内容字典序
         valid_templates.sort(key=lambda t: (len(t), -t[0], t))
         best_template = valid_templates[0]
 
@@ -116,7 +116,7 @@ manager,
             )
         )
 
-    # 4. 全量决策域子批确定性排序（规范 3.2）
+    # 4. 全量决策域子批确定性排序
     def batch_decision_order(b: Batch):
         o = context.orders[b.order_id]
         is_new = 0 if b.order_id in context.new_order_ids else 1
@@ -199,7 +199,7 @@ manager,
     return candidate
 
 def run_independent_baseline(
-manager,
+    manager,
     context: Optional[DynamicRescheduleContext] = None,
     reference_builder: Optional[Callable[[DynamicRescheduleContext], Solution]] = None,
     max_templates: int = 16,

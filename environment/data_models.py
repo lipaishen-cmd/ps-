@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set
 
 # 全局常量
 
@@ -18,7 +18,7 @@ POOL_B = "Pool_B"   # 专用背钻池
 PROCESS_DRILL = "钻孔"   # 普通钻孔工步
 PROCESS_BACKDRILL = "背钻"  # 背钻工步
 
-# 机器固定主轴配置（规范 2.2 节）
+# 机器固定主轴配置
 # Pool D: 3 台 6 轴机 + 5 台 2 轴机
 MACHINE_CONFIGS: List[Dict] = [
     # Pool D – 普通钻孔机
@@ -35,7 +35,7 @@ MACHINE_CONFIGS: List[Dict] = [
     {"machine_id": "B2", "pool_type": POOL_B, "spindles": 2, "machine_type": "2axis_backdrill"},
 ]
 
-# 工时参数（规范 5.3 & 5.4 节，冻结数值，禁止修改）
+# 钻孔与换型物理工时参数
 TIME_PARAMS: Dict[str, Dict] = {
     "2axis_drill": {
         "t_aux": 2.2,        # 辅助装夹时间 (min)
@@ -61,13 +61,13 @@ TIME_PARAMS: Dict[str, Dict] = {
 }
 
 
-# 默认折算换刀孔限（规范 5.3 & 5.4 节）
+# 默认折算换刀孔限
 DEFAULT_H_MAP: Dict[str, int] = {
     PROCESS_DRILL: 1500,
     PROCESS_BACKDRILL: 300,
 }
 
-# 允许的钻削效率值（规范 3.4 节）
+# 允许的钻削效率值
 VALID_EFFICIENCIES: Set[float] = {220.0, 97.0}
 
 
@@ -125,7 +125,7 @@ def _same_optional_time(left: Optional[float], right: Optional[float]) -> bool:
 @dataclass
 class Order:
     """
-    订单对象（规范 2.1 节、3.1 节）
+    订单对象
     所有字段在 data_loader 完成导入后即为只读，算法不得修改。
     """
     order_id: str            # 订单编号，Sheet 内唯一
@@ -139,7 +139,7 @@ class Order:
     eligible_machines: List[str] = field(default_factory=list)  # 合格机器 ID 列表
     raw_machine_grade: str = ""  # 原始字段 "使用的钻机等级/或制定机台"（保留追溯）
 
-    # 动态排程字段（规范第 3 节）
+    # 动态排程字段
     expected_arrival_time: Optional[float] = 0.0  # 预计到达时刻（分钟；None 表示未预报）
     actual_arrival_time: float = 0.0              # 实际到达时刻（分钟；初始订单默认为 0.0）
     release_time: float = 0.0                     # 允许加工释放时刻（分钟；初始订单默认为 0.0）
@@ -177,7 +177,7 @@ class Order:
         self.efficiency = efficiency
         self.H = _validate_positive_integer(self.H, "H", str(self.order_id))
 
-        # 强制校验 W 与数据关系 D1（规范 3.2 节）
+        # 强制校验 W 与数据关系 D1
         expected_W = math.ceil(self.Q / self.S)
         if self.W != expected_W:
             raise ValueError(
@@ -296,34 +296,10 @@ class DynamicInsertEvent:
         if self.order.is_forecasted != self.is_forecasted:
             raise ValueError(f"DynamicInsertEvent {self.event_id}: 事件与订单的预报标记不一致。")
 
-    @property
-    def is_delayed(self) -> bool:
-        """是否晚于预测到达"""
-        return (
-            self.is_forecasted
-            and self.expected_arrival_time is not None
-            and self.actual_arrival_time > self.expected_arrival_time
-        )
-
-    @property
-    def is_early(self) -> bool:
-        """是否早于预测到达"""
-        return (
-            self.is_forecasted
-            and self.expected_arrival_time is not None
-            and self.actual_arrival_time < self.expected_arrival_time
-        )
-
-    @property
-    def is_unforecasted(self) -> bool:
-        """是否为突发未预报插单"""
-        return not self.is_forecasted or self.expected_arrival_time is None
-
-
 @dataclass
 class Machine:
     """
-    机器对象（规范 2.2 节）
+    机器对象
     """
     machine_id: str       # 机器编号，如 "D1", "B2"
     pool_type: str        # 所属资源池 POOL_D 或 POOL_B
@@ -337,10 +313,6 @@ class Machine:
     @property
     def s_setup(self) -> float:
         return TIME_PARAMS[self.machine_type]["s_setup"]
-
-    @property
-    def default_efficiency(self) -> float:
-        return TIME_PARAMS[self.machine_type]["efficiency"]
 
     @property
     def H(self) -> int:
@@ -373,7 +345,7 @@ class Batch:
     stack_count: int     # 该批次叠板单元数（= 占用主轴数）
     machine_id: str      # 指派机器 ID
 
-    # 以下为解码后填充的时间信息（规范 7.5 节）
+    # 以下为解码后填充的时间信息
     start_time: float = 0.0
     finish_time: float = 0.0
     processing_time: float = 0.0  # 由 time_model 计算，与 stack_count 无关
@@ -409,9 +381,6 @@ class MachineQueue:
                 return self.batches.pop(i)
         return None
 
-    def get_batch_ids(self) -> List[int]:
-        return [b.u_id for b in self.batches]
-
     def __len__(self) -> int:
         return len(self.batches)
 
@@ -419,7 +388,7 @@ class MachineQueue:
 @dataclass
 class Solution:
     """
-    调度解对象（规范 8.1~8.4 节、11.3 节）
+    调度解对象
     包含某一资源池内所有机器队列与活动批次的完整状态。
     """
     pool_type: str                            # POOL_D 或 POOL_B
@@ -431,15 +400,8 @@ class Solution:
     total_setup_time: float = 0.0
     spindle_utilization: float = 0.0
 
-    def get_all_active_uids(self) -> List[int]:
-        """返回所有机器队列中的 u_id 有序列表"""
-        uids = []
-        for mq in self.machine_queues.values():
-            uids.extend(mq.get_batch_ids())
-        return uids
-
     def copy(self) -> "Solution":
-        """深拷贝，用于动态重调度事务操作前的状态快照（规范 9.14 节原子事务隔离与回滚）"""
+        """深拷贝，用于动态重调度事务操作前的状态快照（用于动态重调度原子事务快照）"""
         return copy.deepcopy(self)
 
 

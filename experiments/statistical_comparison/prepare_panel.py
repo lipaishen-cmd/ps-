@@ -1,14 +1,22 @@
 """Load registered scheduling outcomes and assemble the paired test panel."""
 from __future__ import annotations
 
-import csv
-import hashlib
 import json
 import math
+import sys
 from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from common.io_utils import (
+    parse_bool as as_bool,
+    read_csv_rows as _csv,
+    sha256_file as sha256,
+)
+
 RULES = ("S_BASE", "FIFO", "SPT", "LPT", "EDD", "ECT")
 MAIN = "AD-HG-DAPPO"
 SINGLE = "AD-HG-SAPPO"
@@ -16,20 +24,6 @@ DEPLOYABLE = "DEPLOYABLE_BEST_RULE"
 IG = ("IG-1x", "IG-10x")
 METHODS = (MAIN, *RULES, DEPLOYABLE, *IG, SINGLE)
 MEASURED_METHODS = (MAIN, *RULES, *IG, SINGLE)
-
-
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def as_bool(value) -> bool:
-    if isinstance(value, bool):
-        return value
-    if str(value).strip().lower() in ("true", "1", "yes"):
-        return True
-    if str(value).strip().lower() in ("false", "0", "no"):
-        return False
-    raise ValueError(f"Invalid completed value {value!r}")
 
 
 def registered_scenarios():
@@ -59,13 +53,8 @@ def registered_scenarios():
     return lookup, sha256(path)
 
 
-def _csv(path):
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        return list(csv.DictReader(stream))
-
-
 def load_records(paths: list[Path], index: dict, index_hash: str):
-    """Accept canonical evaluation CSV, IG runs, and rule replay JSON."""
+    """Accept canonical evaluation CSV and IG runs."""
     records, sources = [], []
     for source in paths:
         path = source.resolve()
@@ -92,24 +81,6 @@ def load_records(paths: list[Path], index: dict, index_hash: str):
                     "final_cmax": row["cmax"] if completed_and_budgeted else None,
                     "checkpoint_type": "not_applicable",
                     "run_kind": "budgeted"})
-        elif name == "rule_replay.json":
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            if payload.get("schema") != "six_rule_replay_v1":
-                raise ValueError(f"Unknown rule replay schema: {path}")
-            for method, attempts in payload["details"].items():
-                for item in attempts:
-                    scenario_path = Path(item["scenario_path"])
-                    if not scenario_path.is_file():
-                        raise ValueError(f"Rule replay source no longer exists: {scenario_path}")
-                    sid = scenario_path.stem
-                    candidates = [(key, row) for key, row in index.items() if key[2] == sid]
-                    if len(candidates) != 1:
-                        raise ValueError(f"Ambiguous rule scenario {sid}")
-                    key, registered = candidates[0]
-                    rows.append({"method_id": method, "split": key[0], "stage": key[1],
-                        "scenario_id": sid, "scenario_sha256": sha256(scenario_path),
-                        "seed": "", "repeat": 1, "completed": item["completed"],
-                        "final_cmax": item["final_cmax"], "checkpoint_type": "not_applicable"})
         elif path.suffix.lower() == ".csv":
             rows = _csv(path)
             if name == "rule_scenario_results.csv":

@@ -20,7 +20,7 @@ for p in (_PROJECT_ROOT, _ENVIRONMENT_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from data_models import Machine, Order, MACHINE_CONFIGS, TIME_PARAMS, POOL_D, POOL_B
+from data_models import Machine, Order, MACHINE_CONFIGS, TIME_PARAMS
 from data_loader import load_test1
 from time_model import processing_time, setup_time
 
@@ -70,7 +70,7 @@ def calibrate_physical_parameters() -> Dict:
     print(f"  [验证通过] 机台 D1(6主轴) 与 D4(2主轴) 测试 B_b ∈ [1, C_m]: 工时变异量 = 0.000000 min (严格独立)。")
 
     # 4. 检验 3：当前机型工时常数与实现配置的一致性
-    print("\n--- [检验 3] 当前机型工时常数配置核验 (式 1~5) ---")
+    print("\n--- [检验 3] 当前机型工时常数配置核验 ---")
     print(f"{'机型类别':>15} | {'装夹工时 t_aux':>14} | {'换型工时 s_setup':>16} | {'单次换刀 t_tool':>14} | {'标准效率 v':>12}")
     print("-" * 80)
     expected_constants = {
@@ -85,7 +85,7 @@ def calibrate_physical_parameters() -> Dict:
         print(f"{mtype:>15} | {actual['t_aux']:>12.1f} min | {actual['s_setup']:>14.1f} min | {actual['t_tool']:>12.1f} min | {actual['efficiency']:>10.1f}")
 
     # 5. 标定检验 4：顺序相关换型时间决策规则闭合性
-    print("\n--- [检验 4] 换型时间计算规则闭合性检验 (式 6~7) ---")
+    print("\n--- [检验 4] 换型时间计算规则闭合性检验 ---")
     m_d1 = machines_dict["D1"]
     s_first = setup_time(m_d1, prev_order_id=None, curr_order_id="ORD_A", is_first_batch=True)
     s_same = setup_time(m_d1, prev_order_id="ORD_A", curr_order_id="ORD_A", is_first_batch=False)
@@ -94,8 +94,8 @@ def calibrate_physical_parameters() -> Dict:
     assert s_first == 13.5 and s_same == 0.0 and s_cross == 13.5, "换型判定逻辑不合规！"
     print(f"  [验证通过] 机台初始首批次换型 = {s_first:.1f} min | 同工单连续加工换型 = {s_same:.1f} min | 跨工单加工换型 = {s_cross:.1f} min")
 
-    # 6. 标定检验 5：动态释放时刻因果闭合递推 (式 16)
-    print("\n--- [检验 5] 释放时刻与开工时间递推因果一致性检验 (式 16) ---")
+    # 6. 标定检验 5：动态释放时刻因果闭合递推
+    print("\n--- [检验 5] 释放时刻与开工时间递推因果一致性检验 ---")
     event_t = 100.0
     release_t = 120.0
     c_prev = 75.0

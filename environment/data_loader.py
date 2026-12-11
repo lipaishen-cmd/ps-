@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 import warnings
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import openpyxl
 
@@ -23,13 +23,13 @@ from eligibility_builder import (
 # 允许的钻孔效率值
 VALID_EFFICIENCIES = {220.0, 97.0}
 
-# 允许的换刀孔限（规范 5.3 & 5.4 节）
+# 允许的换刀孔限
 DEFAULT_H_MAP = {
     PROCESS_DRILL: 1500,
     PROCESS_BACKDRILL: 300,
 }
 
-# 字段名称别名表（规范 3.4 节：允许去除首尾空格和全半角括号标准化）
+# 字段名称别名表（允许去除首尾空格和全半角括号标准化）
 _FIELD_ALIASES: Dict[str, str] = {
     "订单":                    "order_id",
     "订单编号":                "order_id",
@@ -107,7 +107,7 @@ def _validate_required_fields(field_to_col: Dict[str, int], sheet_name: str, fil
             f"数据导入失败：文件 '{filepath}' Sheet '{sheet_name}' "
             f"缺少以下必要字段（列名未能匹配）：{missing}\n"
             f"已识别的字段映射：{field_to_col}\n"
-            f"请核验 Excel 文件列名是否符合规范 3.1 节字段字典。"
+            f"请核验 Excel 文件列名是否符合字段字典要求。"
         )
 
 
@@ -195,7 +195,7 @@ def load_sheet(
 
     if not has_W_col and verify_W:
         warnings.warn(
-            f"Sheet '{sheet_name}' 中未找到'叠数'列，将跳过 TC-01 叠数核验。",
+            f"Sheet '{sheet_name}' 中未找到'叠数'列，将跳过 叠数核验。",
             UserWarning,
         )
 
@@ -241,13 +241,13 @@ def load_sheet(
         S = _safe_int(S_raw, "最大叠片数", order_id_str, sheet_name)
         N = _safe_int(get("N"), "单PNL总孔数", order_id_str, sheet_name)
 
-        # 换刀孔限 H（按工步查默认值，规范 5.3 & 5.4 节）
+        # 换刀孔限 H（按工步查默认值）
         H = DEFAULT_H_MAP[process_type]
 
         # 计算 W（规范数据关系 D1）
         W_computed = math.ceil(Q / S)
 
-        # TC-01：核验 Excel 叠数列（有叠数列时不允许留空绕过 D1 校验）
+        # 核验 Excel 叠数列（有叠数列时不允许留空绕过 D1 校验）
         if has_W_col and verify_W:
             W_excel_raw = get("W_excel")
             if W_excel_raw is None or str(W_excel_raw).strip() == "":
@@ -351,18 +351,18 @@ def load_sheet(
 
         orders.append(order)
 
-    # TC-01 最终报告（累积，一次性输出所有差异）
+    # 最终报告（累积，一次性输出所有差异）
     if d1_errors:
         raise ValueError(
-            f"TC-01 FAIL：共发现 {len(d1_errors)} 条叠数 D1 不一致，求解中止。\n"
+            f"FAIL：共发现 {len(d1_errors)} 条叠数 D1 不一致，求解中止。\n"
             + "\n".join(d1_errors)
             + "\n请检查 Excel 文件或程序计算逻辑。"
         )
 
-    # 构建资格矩阵（TC-04A）
+    # 构建资格矩阵
     build_eligibility_matrix(orders, strict=True)
 
-    # TC-10：验证双资源池隔离
+    # 验证双资源池隔离
     validate_cross_pool_isolation(orders)
 
     return orders
@@ -395,7 +395,7 @@ def load_file(
     finally:
         wb.close()
 
-    # 自动过滤工艺表（规范 3.1 节：数据 Sheet 均命名为 Sheet1~Sheet5）
+    # 自动过滤工艺表（数据 Sheet 均命名为 Sheet1~Sheet5）
     # 工艺表（"钻孔工艺"、"背钻工艺"）不包含订单数据，自动跳过
     DATA_SHEET_KEYWORDS = ["Sheet", "sheet"]
     if sheet_names is None:
@@ -441,7 +441,7 @@ def _find_default_base_dir() -> str:
 
 def load_test1(base_dir: Optional[str] = None, verify_W: bool = True) -> Dict[str, List[Order]]:
     """
-    加载 test_1.xlsx（单工序，仅钻孔订单，实验 1~5，规范 3.2 节）
+    加载 test_1.xlsx（单工序，仅钻孔订单）
 
     返回：{"Sheet1": [...], "Sheet2": [...], ..., "Sheet5": [...]}
     """

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import atexit
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 try:
     import msvcrt

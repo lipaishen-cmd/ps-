@@ -1,10 +1,7 @@
 """Training/evaluation CLI, using the active split manifest and shared simulator."""
 import argparse
-import csv
-import hashlib
 import json
 import math
-import random
 import shutil
 import time
 from dataclasses import asdict
@@ -16,6 +13,13 @@ except ImportError:
     SummaryWriter = None
 from . import ROOT, METHODS
 from .trainer import ExternalTrainer, Config
+from common.io_utils import (
+    read_csv_rows,
+    sha256_file as digest,
+    write_csv_rows,
+    write_json_atomic as write_manifest,
+)
+from common.rng_utils import seed_everything as seed_all
 from dynamic_validator import load_dynamic_orders_and_events
 from dynamic_event_manager import DynamicEventManager
 from dynamic_two_agent_runner import DynamicTwoAgentRunner
@@ -31,7 +35,6 @@ PAPER_BOUNDARY_STATEMENT=(
     '（分别记作 AM-A2C-PCB、TRANSFORMER-A3C-PCB、ETDQN-PCB 和 ATTENTION-DDQN-PCB）。'
 )
 RUN_ARTIFACTS=('best.pt','last.pt','manifest.json','train.csv','results.csv')
-def digest(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def fingerprint(): return {p:digest(ROOT/p) for p in PROTECTED}
 def default_device(): return 'cuda' if torch.cuda.is_available() else 'cpu'
 def canonical_run_dir(method,stage,seed):
@@ -67,10 +70,6 @@ def manager_for(path,max_events=None):
     orders,events=load_dynamic_orders_and_events(str(path),'Sheet1')
     if max_events is not None: events=events[:max_events]
     return DynamicEventManager('Pool_D',orders,events,instance_name='Sheet1',formal_mode=True,scope_mode=DEFAULT_SCOPE_MODE)
-def seed_all(seed):
-    import numpy as np
-    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
-    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
 def outcome(manager,decisions):
     success=(len(decisions)==len(manager.events) and all(d.committed for d in decisions)
              and not manager.pending_event_ids and manager.active_context is None)
@@ -129,17 +128,8 @@ def parse_saved_score(raw):
         return None
     vals=(int(raw[0]),float(raw[1]),float(raw[1]) if len(raw)==2 else float(raw[2]))
     return vals if (math.isfinite(vals[1]) and math.isfinite(vals[2])) else None
-def write_manifest(path,meta):
-    path.write_text(json.dumps(meta,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
-def write_csv(path,rows):
-    if not rows: return
-    fields=sorted(set().union(*(r.keys() for r in rows)))
-    with Path(path).open('w',encoding='utf-8-sig',newline='') as f:
-        writer=csv.DictWriter(f,fieldnames=fields); writer.writeheader(); writer.writerows(rows)
-def read_csv_rows(path):
-    if not Path(path).is_file(): return []
-    with Path(path).open('r',encoding='utf-8-sig',newline='') as f:
-        return list(csv.DictReader(f))
+def write_csv(path, rows):
+    write_csv_rows(path, rows, sort_fields=True)
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--method',choices=METHODS,required=True)
@@ -221,7 +211,7 @@ def main(argv=None):
         except (RuntimeError,ValueError) as exc:
             if args.resume or not auto_resume:
                 raise
-            print(f"[ExternalRL] 检测到旧版不兼容断点 ({exc.__class__.__name__})，自动清理旧产物并从 Episode 0 全新开始: {args.output}",flush=True)
+            print(f"[ExternalRL] 检测到不兼容断点 ({exc.__class__.__name__})，自动清理旧产物并从 Episode 0 全新开始: {args.output}",flush=True)
             for name in RUN_ARTIFACTS: (args.output/name).unlink(missing_ok=True)
             shutil.rmtree(args.output/'tensorboard',ignore_errors=True)
             shutil.rmtree(args.output/'tensorboard_sync',ignore_errors=True)

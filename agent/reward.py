@@ -14,7 +14,7 @@ def compute_macro_event_reward(
     kappa_r: float = 10.0,
 ) -> float:
     """
-    宏观事件级自主奖励 (式 30 / 参数规范 5.1 节):
+    宏观事件级自主奖励:
       R_e^S = - [C_max(S_e^{actor}) - C_max(S^{e-1})] / kappa_R
     完全基于车间在事件前后两个已提交排程的状态差分，不使用外部启发式基线。
     """
@@ -33,7 +33,7 @@ def compute_micro_step_reward(
     min_norm: float = 100.0,
 ) -> float:
     """
-    微观放置单步自主差分奖励 (式 31 / 参数规范 5.1 节):
+    微观放置单步自主差分奖励:
       r_{e,k}^P = -10.0 * Delta C_m(k) / max(100.0, C_max(S_{e,k}^{curr}))
     其中 Delta C_m(k) = C_hat_m^{(k)} - C_bar_g^{(k-1)}。
     施加相对池均值偏晚完工的负反馈，归一化量只取当前 Actor 临时状态。

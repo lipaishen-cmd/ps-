@@ -78,7 +78,7 @@ class ManagerRolloutBuffer:
             next_val = 0.0 if is_done else (last_val if t == n - 1 else self.values[t + 1].item())
             discount = self.gamma ** self.taus[t]
             delta = self.rewards[t] + (0.0 if is_done else discount * next_val) - self.values[t].item()
-            # 半MDP跳步广义优势衰减因子: (gamma * lambda)^{tau_k} (式 33)
+            # 半MDP跳步广义优势衰减因子: (gamma * lambda)^{tau_k}
             # 在 gamma=1.0 环境中，跨步时序衰减严格由 lambda^{tau_k} 驱动：
             # 主方法中 tau_k 为宏观动作对应的真实微观子批步数，持续时间更长的
             # 宏观决策采用更强的时序衰减；统一单 Actor 策略使用其独立的单步轨迹缓冲区。

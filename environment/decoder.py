@@ -49,7 +49,7 @@ def decode_machine(
     frozen_uids: Optional[Iterable[int]] = None,
 ) -> float:
     """
-    对单台机器的作业队列执行全量最早开工递推（式 6, 7, 16）。
+    对单台机器的作业队列执行全量最早开工递推。
 
     参数
     ----
@@ -127,7 +127,7 @@ def decode_machine(
         order = orders_dict[batch.order_id]
         p = processing_time(order=order, machine=machine)
 
-        # 4. 最早开工递推（闭合式 16：B_b^e = max{t_e, r_{o(b)}, C_c^e} + sigma_{cb}^m）
+        # 4. 最早开工递推
         rel = 0.0
         if release_times is not None and batch.order_id in release_times:
             rel = float(release_times[batch.order_id])
@@ -159,7 +159,7 @@ def full_decode(
     frozen_uids: Optional[Iterable[int]] = None,
 ) -> float:
     """
-    对整个调度解执行全量最早开工解码（式 6, 7, 16）。
+    对整个调度解执行全量最早开工解码。
 
     参数
     ----

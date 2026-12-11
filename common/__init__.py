@@ -2,6 +2,7 @@
 
 from .io_utils import (
     load_scenario_index,
+    parse_bool,
     read_csv_rows,
     read_json,
     sha256_file,
@@ -18,6 +19,7 @@ from .paths import (
     ensure_project_paths,
 )
 from .rng_utils import capture_rng_state, restore_rng_state, seed_everything
+from .stats_utils import holm_adjust
 
 __all__ = [
     "AGENT_DIR",
@@ -28,7 +30,9 @@ __all__ = [
     "RESULT_DIR",
     "capture_rng_state",
     "ensure_project_paths",
+    "holm_adjust",
     "load_scenario_index",
+    "parse_bool",
     "read_csv_rows",
     "read_json",
     "restore_rng_state",

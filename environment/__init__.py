@@ -2,7 +2,6 @@
 
 from .decoder import decode_machine, full_decode
 from .solution_lifecycle import (
-    clone_solution,
     create_empty_solution,
     normalize_solution,
     validate_solution,
@@ -16,7 +15,6 @@ __all__ = [
     "full_decode",
     "decode_machine",
     "create_empty_solution",
-    "clone_solution",
     "validate_solution",
     "normalize_solution",
 ]

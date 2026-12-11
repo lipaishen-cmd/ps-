@@ -8,7 +8,6 @@ substitution is admitted.
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import sys
 import time
@@ -47,6 +46,7 @@ from ablation_common import (
     resolve_evaluation_scenarios,
     save_event_records,
 )
+from common.io_utils import sha256_file as _sha256
 from data_models import POOL_D
 from dynamic_event_manager import DynamicEventManager
 from dynamic_validator import load_dynamic_orders_and_events
@@ -58,14 +58,6 @@ from single_actor_ppo_trainer import (
     SINGLE_ACTOR_METHOD_ID,
 )
 from train_single_actor import load_single_actor_trainer
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def validate_checkpoint_pair_contract(

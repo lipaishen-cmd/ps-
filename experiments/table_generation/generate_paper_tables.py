@@ -9,10 +9,8 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
-import os
 import statistics
 import sys
 from collections import defaultdict
@@ -29,11 +27,9 @@ for directory in (THIS_DIR, ROOT):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
+from common.io_utils import sha256_file as _sha256, write_csv_rows as _write_csv
+from common.stats_utils import holm_adjust
 from table_common import load_table_config
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _to_float(value: Any) -> Optional[float]:
@@ -91,21 +87,6 @@ def wilcoxon_p(
         return 1.0
     res = stats.wilcoxon(diffs, zero_method="wilcox", alternative="two-sided", method="auto")
     return float(res.pvalue)
-
-
-def holm_adjust(p_values: Sequence[Optional[float]]) -> List[Optional[float]]:
-    valid_indices = [i for i, p in enumerate(p_values) if p is not None]
-    adjusted: List[Optional[float]] = [None] * len(p_values)
-    if not valid_indices:
-        return adjusted
-    ordered = sorted(valid_indices, key=lambda i: float(p_values[i]))  # type: ignore[arg-type]
-    running_max = 0.0
-    m = len(ordered)
-    for rank, idx in enumerate(ordered):
-        raw_p = float(p_values[idx])  # type: ignore[arg-type]
-        running_max = max(running_max, min(1.0, (m - rank) * raw_p))
-        adjusted[idx] = running_max
-    return adjusted
 
 
 def _compute_val_convergence(val_curve_path: Optional[Path]) -> Dict[Tuple[int, str], Dict[str, Any]]:
@@ -243,19 +224,6 @@ def _normalize_wide_rows(csv_path: Path, rules: Sequence[str]) -> List[Dict[str,
         row["imp_vs_s_base_pct"] = ((s_base - prop) / s_base * 100.0) if (prop is not None and s_base) else None
         row["imp_vs_ablation_pct"] = ((abla - prop) / abla * 100.0) if (prop is not None and abla) else None
     return rows
-
-
-def _write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
-    if not rows:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(dict.fromkeys(k for r in rows for k in r.keys()))
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    os.replace(tmp, path)
 
 
 def _to_markdown_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
@@ -487,7 +455,7 @@ def generate_all_tables_from_csv(
             pooled_p_vals.append(p_raw)
         t35_rows.append(row_dict)
 
-    # Holm adjust across the 10 opponents (excluding Min Rule post-hoc or including? Follow L9: 6 rules + deployable + SAPPO; keep Min Rule unadjusted / separate)
+    # Holm adjust across the 10 deployable/ablation/rule opponents (excluding Min Rule post-hoc envelope)
     holm_targets = [
         i for i, r in enumerate(t35_rows)
         if r["method"] not in ("AD-HG-DAPPO", "Min Rule (事后包络, 不可部署)")
@@ -521,7 +489,7 @@ def generate_all_tables_from_csv(
         ],
     )
     (out_dir / "table_35.md").write_text(
-        "# 表 35（L1/L9/L10 重构版）：各阶段按训练/验证/测试分栏对比与合并测试统计检验\n\n"
+        "# 表 35：各阶段按训练/验证/测试分栏对比与合并测试统计检验\n\n"
         + t35_md + "\n",
         encoding="utf-8",
     )
@@ -574,7 +542,7 @@ def generate_all_tables_from_csv(
         ],
     )
     (out_dir / "table_36.md").write_text(
-        "# 表 36（L2/L3/L5 重构版）：分层双 Actor 与单策略消融分划分均值及稳健收敛指标\n\n"
+        "# 表 36：分层双 Actor 与单策略消融分划分均值及稳健收敛指标\n\n"
         + t36_md + "\n",
         encoding="utf-8",
     )
@@ -708,7 +676,7 @@ def generate_all_tables_from_csv(
         ],
     )
     (out_dir / "table_38.md").write_text(
-        "# 表 38（L1/L4/L10 重构版）：按数据划分与分布内外严格分列的汇总表\n\n"
+        "# 表 38：按数据划分与分布内外严格分列的汇总表\n\n"
         + t38_md + "\n",
         encoding="utf-8",
     )
@@ -745,7 +713,7 @@ def generate_all_tables_from_csv(
         ],
     )
     (out_dir / "table_39.md").write_text(
-        "# 表 39（附录 H 自动生成版）：全场景参数与实测完工时间总表\n\n"
+        "# 表 39：全场景参数与实测完工时间总表\n\n"
         + t39_md + "\n",
         encoding="utf-8",
     )
@@ -829,7 +797,7 @@ def generate_all_tables_from_csv(
     )
 
     master_md = "\n\n".join([
-        f"# L3 单一 CSV 自动出表总览\n\n- 权威数据源：`{auth_csv}` (SHA-256: `{csv_sha[:16]}...`)\n- 生成时间：{inline_numbers['generated_at']}\n- 各阶段可部署最佳规则（仅由 train+val 选定）：`{inline_numbers['deployable_rule_by_stage']}`",
+        f"# 单一 CSV 自动出表总览\n\n- 权威数据源：`{auth_csv}` (SHA-256: `{csv_sha[:16]}...`)\n- 生成时间：{inline_numbers['generated_at']}\n- 各阶段可部署最佳规则（仅由 train+val 选定）：`{inline_numbers['deployable_rule_by_stage']}`",
         (out_dir / "table_35.md").read_text(encoding="utf-8"),
         (out_dir / "table_36.md").read_text(encoding="utf-8"),
         (out_dir / "table_37.md").read_text(encoding="utf-8"),

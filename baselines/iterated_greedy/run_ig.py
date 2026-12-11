@@ -17,10 +17,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from baselines.iterated_greedy.event_ig import IGConfig, ROOT, run_ig_scenario
-
-
-def sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+from common.io_utils import sha256_file as sha256, write_csv_rows as write_csv, write_json_atomic as write_json
 
 
 def source_hash():
@@ -59,20 +56,6 @@ def select_scenarios(split="test", stage=None, scenario_ids=None):
     if len({r["scenario_id"] for r in selected}) != len(selected):
         raise ValueError("Duplicate scenario IDs.")
     return selected
-
-
-def write_json(path, payload):
-    Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-
-def write_csv(path, rows):
-    if not rows:
-        return
-    fields = list(dict.fromkeys(k for row in rows for k in row))
-    with Path(path).open("w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def new_output(path=None, prefix="ig"):

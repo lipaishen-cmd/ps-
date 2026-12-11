@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import random
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-import numpy as np
 import torch
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -23,6 +20,8 @@ for path in (THIS_DIR, EXPERIMENT_ROOT, PROJECT_ROOT, ENVIRONMENT_DIR, AGENT_DIR
     if value not in sys.path:
         sys.path.insert(0, value)
 
+from common.io_utils import sha256_file as _sha256
+from common.rng_utils import seed_everything
 from data_models import POOL_D
 from dynamic_event_manager import (
     INITIAL_SOLUTION_BUILDER_VERSION,
@@ -61,14 +60,6 @@ from single_actor_ppo_trainer import (
 from configs.experiment_protocol import DEFAULT_FORMAL_SEED, FORMAL_SEEDS, validate_formal_seed
 
 SINGLE_ACTOR_RESULTS_DIR = PROJECT_ROOT / "result" / "消融实验"
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def resolve_single_actor_run_paths(stage: int, seed: int) -> Dict[str, Path]:
@@ -171,11 +162,7 @@ def train_single_actor_stage(
     """Train one independent Stage under the main experiment's protocol."""
     if stage not in (1, 2, 3):
         raise ValueError(f"stage must be 1, 2 or 3; received {stage!r}.")
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    seed_everything(seed)
 
     paths = resolve_single_actor_run_paths(stage, seed)
     run_dir = paths["run_dir"]

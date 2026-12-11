@@ -6,8 +6,9 @@ import csv
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .paths import DATA_DIR
 
@@ -28,6 +29,18 @@ def read_json(path: PathLike, *, encoding: str = "utf-8-sig") -> Any:
     return json.loads(Path(path).read_text(encoding=encoding))
 
 
+def parse_bool(value: Any, *, allow_empty_false: bool = False) -> bool:
+    """Parse boolean strings/scalars consistently across evaluators and CLI tools."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "y"}:
+        return True
+    if text in {"0", "false", "no", "n"} or (allow_empty_false and text == ""):
+        return False
+    raise ValueError(f"无法解析布尔值 {value!r}")
+
+
 def write_json_atomic(
     path: PathLike,
     payload: Any,
@@ -35,15 +48,25 @@ def write_json_atomic(
     indent: int = 2,
     allow_nan: bool = False,
 ) -> Path:
-    """Atomically write JSON via a temporary file in the same directory."""
+    """Atomically write JSON via a PID-scoped temporary file with Windows lock retries."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_suffix(target.suffix + ".tmp")
-    tmp_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=indent, allow_nan=allow_nan) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(tmp_path, target)
+    tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+    serialized = json.dumps(payload, ensure_ascii=False, indent=indent, allow_nan=allow_nan) + "\n"
+    for attempt in range(3):
+        try:
+            tmp_path.write_text(serialized, encoding="utf-8")
+            os.replace(tmp_path, target)
+            return target
+        except (PermissionError, OSError):
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            if attempt == 2:
+                raise
+            time.sleep(0.05)
     return target
 
 
@@ -61,17 +84,37 @@ def write_csv_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     fieldnames: Optional[Sequence[str]] = None,
+    sort_fields: bool = False,
 ) -> None:
     """Write rows to a UTF-8-SIG CSV file."""
     if not rows and not fieldnames:
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    cols = list(fieldnames) if fieldnames else list(dict.fromkeys(k for row in rows for k in row))
-    with target.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=cols)
-        writer.writeheader()
-        writer.writerows(rows)
+    if fieldnames:
+        cols = list(fieldnames)
+    elif sort_fields:
+        cols = sorted(set().union(*(row.keys() for row in rows)))
+    else:
+        cols = list(dict.fromkeys(k for row in rows for k in row))
+    tmp_path = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+    for attempt in range(3):
+        try:
+            with tmp_path.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=cols)
+                writer.writeheader()
+                writer.writerows(rows)
+            os.replace(tmp_path, target)
+            return
+        except (PermissionError, OSError):
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            if attempt == 2:
+                raise
+            time.sleep(0.05)
 
 
 def load_scenario_index(

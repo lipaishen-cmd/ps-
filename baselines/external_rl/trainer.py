@@ -1,9 +1,9 @@
 import copy
 import random
 from dataclasses import dataclass, asdict
-import numpy as np
 import torch
 from torch import nn
+from common.rng_utils import capture_rng_state, restore_rng_state
 from hppo_trainer import FORMAL_DYNAMIC_REWARD_SCALE, HPPOTrainer
 from critics import SharedValueCritic
 from scope_selector import DEFAULT_SCOPE_MODE
@@ -31,10 +31,7 @@ class Config:
     ga_mutation:float=0.15
 
 class ExternalTrainer(HPPOTrainer):
-    """Reuse only the existing episode collector; never call PPO.update_policies.
-
-    Paper-specific adaptations are explicit in README; method IDs carry PCB.
-    """
+    """Reuse only the existing episode collector; never call PPO.update_policies."""
     def __init__(self,method,config=None,device=None):
         self.config=config or Config(); c=self.config
         if method not in METHODS: raise ValueError(method)
@@ -128,11 +125,13 @@ class ExternalTrainer(HPPOTrainer):
         n_split=min(len(split_items),max(1,bs//2))
         n_place=min(len(place_items),bs-n_split)
         return random.sample(split_items,n_split)+random.sample(place_items,n_place)
-    def optimize(self,loss):
-        self.optimizer.zero_grad(); loss.backward()
-        norm=nn.utils.clip_grad_norm_(self.all_params,self.config.max_grad_norm,error_if_nonfinite=True)
-        self.optimizer.step(); self.training_updates+=1
-        return {'loss':float(loss.detach()),'gradient_norm':float(norm)}
+    def optimize(self, loss):
+        self.optimizer.zero_grad()
+        loss.backward()
+        norm = nn.utils.clip_grad_norm_(self.all_params, self.config.max_grad_norm, error_if_nonfinite=True)
+        self.optimizer.step()
+        self.training_updates += 1
+        return {'loss': float(loss.detach()), 'gradient_norm': float(norm)}
     def update_policies(self):
         if self.method in ('am_a2c','transformer_a3c'):
             loss=self.actor_loss(); out={} if loss is None else self.optimize(loss)
@@ -176,40 +175,39 @@ class ExternalTrainer(HPPOTrainer):
                     with torch.no_grad():
                         for t,p in zip(self.target.parameters(),self.model.parameters()):
                             t.lerp_(p,self.config.target_tau)
-        self.manager_buffer.reset(); self.worker_buffer.reset()
+        self.manager_buffer.reset()
+        self.worker_buffer.reset()
         return out
-    def save(self,path,metadata):
-        cuda_rng=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-        torch.save(dict(format='external-rl-pcb-v1',method=self.method,config=asdict(self.config),
-                        device=str(self.device),
-                        model=self.model.state_dict(),target=self.target.state_dict(),
-                        optimizer=self.optimizer.state_dict(),updates=self.training_updates,
-                        replay=self.replay,metadata=metadata,
-                        python_rng=random.getstate(),numpy_rng=np.random.get_state(),
-                        torch_rng=torch.get_rng_state(),cuda_rng=cuda_rng),path)
+    def save(self, path, metadata):
+        torch.save(
+            dict(
+                format="external-rl-pcb-v1",
+                method=self.method,
+                config=asdict(self.config),
+                device=str(self.device),
+                model=self.model.state_dict(),
+                target=self.target.state_dict(),
+                optimizer=self.optimizer.state_dict(),
+                updates=self.training_updates,
+                replay=self.replay,
+                metadata=metadata,
+                **capture_rng_state(),
+            ),
+            path,
+        )
+
     @classmethod
-    def load(cls,path,device=None,restore_rng=False):
+    def load(cls, path, device=None, restore_rng=False):
         # Only load locally generated, trusted checkpoints (graphs require pickle).
-        payload=torch.load(path,map_location='cpu',weights_only=False)
-        if payload['format']!='external-rl-pcb-v1': raise ValueError('checkpoint schema mismatch')
-        obj=cls(payload['method'],Config(**payload['config']),device=device)
-        obj.model.load_state_dict(payload['model']); obj.target.load_state_dict(payload['target'])
-        obj.optimizer.load_state_dict(payload['optimizer']); obj.replay=payload['replay']
-        obj.training_updates=payload['updates']
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        if payload["format"] != "external-rl-pcb-v1":
+            raise ValueError("checkpoint schema mismatch")
+        obj = cls(payload["method"], Config(**payload["config"]), device=device)
+        obj.model.load_state_dict(payload["model"])
+        obj.target.load_state_dict(payload["target"])
+        obj.optimizer.load_state_dict(payload["optimizer"])
+        obj.replay = payload["replay"]
+        obj.training_updates = payload["updates"]
         if restore_rng:
-            if 'python_rng' in payload and payload['python_rng'] is not None:
-                random.setstate(payload['python_rng'])
-            if 'numpy_rng' in payload and payload['numpy_rng'] is not None:
-                np.random.set_state(payload['numpy_rng'])
-            if 'torch_rng' in payload and payload['torch_rng'] is not None:
-                torch_rng=payload['torch_rng']
-                if isinstance(torch_rng,torch.Tensor):
-                    torch_rng=torch_rng.detach().cpu().to(dtype=torch.uint8)
-                torch.set_rng_state(torch_rng)
-            if payload.get('cuda_rng') is not None and torch.cuda.is_available():
-                cuda_rng=[
-                    state.detach().cpu().to(dtype=torch.uint8) if isinstance(state,torch.Tensor) else state
-                    for state in payload['cuda_rng']
-                ]
-                torch.cuda.set_rng_state_all(cuda_rng)
-        return obj,payload['metadata']
+            restore_rng_state(payload)
+        return obj, payload["metadata"]

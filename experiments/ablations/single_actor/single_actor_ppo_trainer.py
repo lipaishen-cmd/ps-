@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-import random
 import sys
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -141,8 +139,7 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
             d_hidden=self.d_h,
         ).to(device)
 
-        # Compatibility aliases point to the same objects; no second Actor or
-        # second Critic is instantiated.
+        # Unified interface attributes pointing to the single Actor and shared Critic.
         self.manager_policy = self.single_actor_policy
         self.worker_policy = self.single_actor_policy
         self.manager_critic = self.shared_critic
@@ -424,6 +421,279 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
             torch.cat(batch_rows, dim=0),
         )
 
+    def _run_actor_epoch(
+        self,
+        total_actor_items: int,
+        batch_size: int,
+        old_log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+        epoch: int,
+    ) -> Tuple[Dict[str, Any], bool, Optional[float]]:
+        """Run one Single-Actor mini-batch epoch over unified split/placement transitions."""
+        type_diagnostics = {
+            SPLIT_ACTION: {
+                "evaluations": 0.0,
+                "policy_loss_sum": 0.0,
+                "entropy_sum": 0.0,
+                "kl_sum": 0.0,
+                "clip_sum": 0.0,
+                "ratio_sum": 0.0,
+            },
+            PLACEMENT_ACTION: {
+                "evaluations": 0.0,
+                "policy_loss_sum": 0.0,
+                "entropy_sum": 0.0,
+                "kl_sum": 0.0,
+                "clip_sum": 0.0,
+                "ratio_sum": 0.0,
+            },
+        }
+        policy_loss_sum = 0.0
+        entropy_loss_sum = 0.0
+        processed_count = 0
+        ratios: List[float] = []
+        clipped: List[float] = []
+        kls: List[float] = []
+        actor_norms: List[float] = []
+        adaptive_entropy_values = {SPLIT_ACTION: [], PLACEMENT_ACTION: []}
+        actor_optimizer_steps = 0
+        mini_batches_processed = 0
+        stopped = False
+        aborted_first_kl: Optional[float] = None
+
+        if total_actor_items <= 0:
+            return (
+                {
+                    "type_diagnostics": type_diagnostics,
+                    "policy_loss_sum": policy_loss_sum,
+                    "entropy_loss_sum": entropy_loss_sum,
+                    "processed_count": processed_count,
+                    "ratios": ratios,
+                    "clipped": clipped,
+                    "kls": kls,
+                    "actor_norms": actor_norms,
+                    "adaptive_entropy_values": adaptive_entropy_values,
+                    "actor_optimizer_steps": actor_optimizer_steps,
+                    "mini_batches_processed": mini_batches_processed,
+                },
+                stopped,
+                aborted_first_kl,
+            )
+
+        permutation = torch.randperm(total_actor_items)
+        for start in range(0, total_actor_items, batch_size):
+            indices = permutation[start : start + batch_size]
+            policy_loss = torch.tensor(0.0, device=self.device)
+            entropy_loss_by_type = {
+                SPLIT_ACTION: torch.tensor(0.0, device=self.device),
+                PLACEMENT_ACTION: torch.tensor(0.0, device=self.device),
+            }
+            entropy_count_by_type = {SPLIT_ACTION: 0, PLACEMENT_ACTION: 0}
+            norm_entropy_sum_by_type = {SPLIT_ACTION: 0.0, PLACEMENT_ACTION: 0.0}
+            norm_entropy_count_by_type = {SPLIT_ACTION: 0, PLACEMENT_ACTION: 0}
+            mb_ratios: List[float] = []
+            mb_clipped: List[float] = []
+            mb_kls: List[float] = []
+            mb_type_diag = {
+                SPLIT_ACTION: {
+                    "evaluations": 0.0,
+                    "policy_loss_sum": 0.0,
+                    "entropy_sum": 0.0,
+                    "kl_sum": 0.0,
+                    "clip_sum": 0.0,
+                    "ratio_sum": 0.0,
+                },
+                PLACEMENT_ACTION: {
+                    "evaluations": 0.0,
+                    "policy_loss_sum": 0.0,
+                    "entropy_sum": 0.0,
+                    "kl_sum": 0.0,
+                    "clip_sum": 0.0,
+                    "ratio_sum": 0.0,
+                },
+            }
+            idx_list = [int(tensor_index.item()) for tensor_index in indices]
+            mb_graphs = []
+            for index in idx_list:
+                item = self.rollout_buffer.transitions[index]
+                graph = item.get("graph")
+                if graph is None:
+                    raise RuntimeError("Single-Actor transition is missing its source graph.")
+                mb_graphs.append(graph)
+            batched_g, emb_out, g_out = self._encode_graph_batch(mb_graphs)
+            if batched_g is not None:
+                order_ptr = batched_g["order"].ptr.tolist()
+                tpl_ptr = batched_g["template"].ptr.tolist()
+                sub_ptr = batched_g["subbatch"].ptr.tolist()
+                slot_ptr = batched_g["slot"].ptr.tolist()
+
+            for local_k, index in enumerate(idx_list):
+                item = self.rollout_buffer.transitions[index]
+                if batched_g is not None:
+                    global_embedding = g_out[local_k : local_k + 1]
+                    if item["decision_type"] == SPLIT_ACTION:
+                        abs_f = order_ptr[local_k] + int(item["frontier_idx"])
+                        distribution, _ = self._distribution_from_encoded(
+                            item,
+                            global_embedding=global_embedding,
+                            h_order=emb_out["order"][abs_f : abs_f + 1],
+                            h_templates=emb_out["template"][tpl_ptr[local_k] : tpl_ptr[local_k + 1]],
+                        )
+                    else:
+                        abs_s = sub_ptr[local_k] + int(item["sub_idx"])
+                        distribution, _ = self._distribution_from_encoded(
+                            item,
+                            global_embedding=global_embedding,
+                            h_batch=emb_out["subbatch"][abs_s : abs_s + 1],
+                            h_slots=emb_out["slot"][slot_ptr[local_k] : slot_ptr[local_k + 1]],
+                        )
+                else:
+                    embeddings, global_embedding = emb_out[local_k]
+                    if item["decision_type"] == SPLIT_ACTION:
+                        f_idx = int(item["frontier_idx"])
+                        distribution, _ = self._distribution_from_encoded(
+                            item,
+                            global_embedding=global_embedding,
+                            h_order=embeddings["order"][f_idx : f_idx + 1],
+                            h_templates=embeddings["template"],
+                        )
+                    else:
+                        s_idx = int(item["sub_idx"])
+                        distribution, _ = self._distribution_from_encoded(
+                            item,
+                            global_embedding=global_embedding,
+                            h_batch=embeddings["subbatch"][s_idx : s_idx + 1],
+                            h_slots=embeddings["slot"],
+                        )
+                action = torch.tensor(item["action_idx"], dtype=torch.long, device=self.device)
+                new_log_prob = distribution.log_prob(action)
+                sample_policy_loss, ratio_value, clipped_value, kl_value = self._ppo_surrogate_step(
+                    new_log_prob, old_log_probs[index], advantages[index], self.clip_eps, "SingleActor"
+                )
+                sample_entropy = distribution.entropy()
+                decision_type = item["decision_type"]
+
+                policy_loss = policy_loss + sample_policy_loss
+                entropy_loss_by_type[decision_type] = (
+                    entropy_loss_by_type[decision_type] - sample_entropy
+                )
+                entropy_count_by_type[decision_type] += 1
+                if decision_type == SPLIT_ACTION:
+                    n_valid_act = sum(
+                        1 for t in item["templates"] if item["template_mask"].get(t, 0) == 1
+                    )
+                    if n_valid_act >= 2:
+                        norm_entropy_sum_by_type[decision_type] += (
+                            float(sample_entropy.detach().item()) / math.log(n_valid_act)
+                        )
+                        norm_entropy_count_by_type[decision_type] += 1
+                elif decision_type == PLACEMENT_ACTION:
+                    n_valid_act = len(item["valid_slots"])
+                    if n_valid_act >= 2:
+                        norm_entropy_sum_by_type[decision_type] += (
+                            float(sample_entropy.detach().item()) / math.log(n_valid_act)
+                        )
+                        norm_entropy_count_by_type[decision_type] += 1
+                mb_ratios.append(ratio_value)
+                mb_clipped.append(clipped_value)
+                mb_kls.append(kl_value)
+                diagnostics = mb_type_diag[decision_type]
+                diagnostics["evaluations"] += 1.0
+                diagnostics["policy_loss_sum"] += float(sample_policy_loss.detach().item())
+                diagnostics["entropy_sum"] += float(sample_entropy.detach().item())
+                diagnostics["kl_sum"] += kl_value
+                diagnostics["clip_sum"] += clipped_value
+                diagnostics["ratio_sum"] += ratio_value
+
+            size = max(1, len(indices))
+            recent_kl = float(sum(mb_kls) / max(1, len(mb_kls))) if mb_kls else 0.0
+            if recent_kl > self.max_kl:
+                stopped = True
+                aborted_first_kl = recent_kl if (epoch == 0 and processed_count == 0) else None
+                break
+
+            policy_loss = policy_loss / size
+            entropy_loss = sum(entropy_loss_by_type.values()) / size
+            entropy_regularizer = torch.tensor(0.0, device=self.device)
+            mb_adaptive_entropies: List[Tuple[str, float]] = []
+            for decision_type in (SPLIT_ACTION, PLACEMENT_ACTION):
+                type_count = entropy_count_by_type[decision_type]
+                if type_count <= 0:
+                    continue
+                norm_count = norm_entropy_count_by_type[decision_type]
+                mean_norm_ent = (
+                    norm_entropy_sum_by_type[decision_type] / norm_count
+                    if norm_count > 0
+                    else None
+                )
+                adaptive_entropy = self.adaptive_entropy_coefficient(
+                    decision_type,
+                    mean_norm_ent,
+                )
+                mb_adaptive_entropies.append((decision_type, adaptive_entropy))
+                entropy_regularizer = entropy_regularizer + (
+                    adaptive_entropy
+                    * entropy_loss_by_type[decision_type]
+                    / size
+                )
+            actor_loss = policy_loss + entropy_regularizer
+            self.optimizer_actor.zero_grad()
+            actor_loss.backward()
+            actor_norm = nn.utils.clip_grad_norm_(self.actor_params, self.max_grad_norm)
+            if torch.isfinite(torch.as_tensor(actor_norm)):
+                self.optimizer_actor.step()
+                actor_optimizer_steps += 1
+            actor_norms.append(float(torch.as_tensor(actor_norm).item()))
+            mini_batches_processed += 1
+            for decision_type, adaptive_entropy in mb_adaptive_entropies:
+                adaptive_entropy_values[decision_type].append(adaptive_entropy)
+            ratios.extend(mb_ratios)
+            clipped.extend(mb_clipped)
+            kls.extend(mb_kls)
+            for decision_type, mb_vals in mb_type_diag.items():
+                for key, val in mb_vals.items():
+                    type_diagnostics[decision_type][key] += val
+            policy_loss_sum += float(policy_loss.item()) * size
+            entropy_loss_sum += float(entropy_loss.item()) * size
+            processed_count += size
+
+        return (
+            {
+                "type_diagnostics": type_diagnostics,
+                "policy_loss_sum": policy_loss_sum,
+                "entropy_loss_sum": entropy_loss_sum,
+                "processed_count": processed_count,
+                "ratios": ratios,
+                "clipped": clipped,
+                "kls": kls,
+                "actor_norms": actor_norms,
+                "adaptive_entropy_values": adaptive_entropy_values,
+                "actor_optimizer_steps": actor_optimizer_steps,
+                "mini_batches_processed": mini_batches_processed,
+            },
+            stopped,
+            aborted_first_kl,
+        )
+
+    def _run_critic_epoch(self, returns: torch.Tensor) -> Tuple[float, Optional[float], bool]:
+        """Run one shared Critic update over the rollout buffer."""
+        g_batch, h_order_batch, h_batch = self._current_critic_inputs()
+        values = self.shared_critic(
+            g_batch.detach(), h_order_batch.detach(), h_batch.detach()
+        ).squeeze(-1)
+        value_loss = F.smooth_l1_loss(values, returns, beta=1.0)
+        loss_tp_val = float(value_loss.item())
+        if value_loss.requires_grad:
+            self.optimizer_critic.zero_grad()
+            (self.c_val * value_loss).backward()
+            critic_norm = nn.utils.clip_grad_norm_(self.critic_params, self.max_grad_norm)
+            stepped = False
+            if torch.isfinite(torch.as_tensor(critic_norm)):
+                self.optimizer_critic.step()
+                stepped = True
+            return loss_tp_val, float(torch.as_tensor(critic_norm).item()), stepped
+        return loss_tp_val, None, False
+
     def update_policies(self) -> Dict[str, float]:
         """Run one transition-weighted PPO objective across split/placement."""
         n_tp = len(self.rollout_buffer)
@@ -434,12 +704,9 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
         raw_advantages = torch.tensor(
             self.rollout_buffer.advantages, dtype=torch.float32, device=self.device
         )
-        advantages = raw_advantages.clone()
-        returns = torch.tensor(
-            self.rollout_buffer.returns, dtype=torch.float32, device=self.device
+        advantages, returns = self._prepare_gae_tensors(
+            self.rollout_buffer.advantages, self.rollout_buffer.returns, self.device
         )
-        if n_tp > 1:
-            advantages = (advantages - advantages.mean()) / (advantages.std() + 1.0e-8)
         old_log_probs = torch.stack(
             [torch.as_tensor(t["log_prob"]).to(self.device).reshape(()) for t in self.rollout_buffer.transitions]
         )
@@ -476,251 +743,27 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
             PLACEMENT_ACTION: [],
         }
         for epoch in range(self.ppo_epochs):
-            aborted_first_kl = None
-            type_diagnostics = {
-                SPLIT_ACTION: {
-                    "evaluations": 0.0,
-                    "policy_loss_sum": 0.0,
-                    "entropy_sum": 0.0,
-                    "kl_sum": 0.0,
-                    "clip_sum": 0.0,
-                    "ratio_sum": 0.0,
-                },
-                PLACEMENT_ACTION: {
-                    "evaluations": 0.0,
-                    "policy_loss_sum": 0.0,
-                    "entropy_sum": 0.0,
-                    "kl_sum": 0.0,
-                    "clip_sum": 0.0,
-                    "ratio_sum": 0.0,
-                },
-            }
-            policy_loss_sum = 0.0
-            entropy_loss_sum = 0.0
-            processed_count = 0
-            ratios: List[float] = []
-            clipped: List[float] = []
-            kls: List[float] = []
-            actor_norms: List[float] = []
-            critic_norms: List[float] = []
+            epoch_stats, stopped, aborted_first_kl = self._run_actor_epoch(
+                total_actor_items, batch_size, old_log_probs, advantages, epoch
+            )
+            actor_optimizer_steps += epoch_stats["actor_optimizer_steps"]
+            mini_batches_processed += epoch_stats["mini_batches_processed"]
+            for dt in (SPLIT_ACTION, PLACEMENT_ACTION):
+                adaptive_entropy_values[dt].extend(epoch_stats["adaptive_entropy_values"][dt])
 
-            if total_actor_items > 0:
-                permutation = torch.randperm(total_actor_items)
-                for start in range(0, total_actor_items, batch_size):
-                    indices = permutation[start : start + batch_size]
-                    policy_loss = torch.tensor(0.0, device=self.device)
-                    entropy_loss_by_type = {
-                        SPLIT_ACTION: torch.tensor(0.0, device=self.device),
-                        PLACEMENT_ACTION: torch.tensor(0.0, device=self.device),
-                    }
-                    entropy_count_by_type = {
-                        SPLIT_ACTION: 0,
-                        PLACEMENT_ACTION: 0,
-                    }
-                    norm_entropy_sum_by_type = {
-                        SPLIT_ACTION: 0.0,
-                        PLACEMENT_ACTION: 0.0,
-                    }
-                    norm_entropy_count_by_type = {
-                        SPLIT_ACTION: 0,
-                        PLACEMENT_ACTION: 0,
-                    }
-                    mb_ratios: List[float] = []
-                    mb_clipped: List[float] = []
-                    mb_kls: List[float] = []
-                    mb_type_diag = {
-                        SPLIT_ACTION: {
-                            "evaluations": 0.0,
-                            "policy_loss_sum": 0.0,
-                            "entropy_sum": 0.0,
-                            "kl_sum": 0.0,
-                            "clip_sum": 0.0,
-                            "ratio_sum": 0.0,
-                        },
-                        PLACEMENT_ACTION: {
-                            "evaluations": 0.0,
-                            "policy_loss_sum": 0.0,
-                            "entropy_sum": 0.0,
-                            "kl_sum": 0.0,
-                            "clip_sum": 0.0,
-                            "ratio_sum": 0.0,
-                        },
-                    }
-                    idx_list = [int(tensor_index.item()) for tensor_index in indices]
-                    mb_graphs = []
-                    for index in idx_list:
-                        item = self.rollout_buffer.transitions[index]
-                        graph = item.get("graph")
-                        if graph is None:
-                            raise RuntimeError("Single-Actor transition is missing its source graph.")
-                        mb_graphs.append(graph)
-                    batched_g, emb_out, g_out = self._encode_graph_batch(mb_graphs)
-                    if batched_g is not None:
-                        order_ptr = batched_g["order"].ptr.tolist()
-                        tpl_ptr = batched_g["template"].ptr.tolist()
-                        sub_ptr = batched_g["subbatch"].ptr.tolist()
-                        slot_ptr = batched_g["slot"].ptr.tolist()
+            processed_count = epoch_stats["processed_count"]
+            policy_total = epoch_stats["policy_loss_sum"] / max(1, processed_count)
+            entropy_total = epoch_stats["entropy_loss_sum"] / max(1, processed_count)
+            ratios = epoch_stats["ratios"]
+            clipped = epoch_stats["clipped"]
+            kls = epoch_stats["kls"]
+            actor_norms = epoch_stats["actor_norms"]
+            type_diagnostics = epoch_stats["type_diagnostics"]
 
-                    for local_k, index in enumerate(idx_list):
-                        item = self.rollout_buffer.transitions[index]
-                        if batched_g is not None:
-                            global_embedding = g_out[local_k : local_k + 1]
-                            if item["decision_type"] == SPLIT_ACTION:
-                                abs_f = order_ptr[local_k] + int(item["frontier_idx"])
-                                distribution, _ = self._distribution_from_encoded(
-                                    item,
-                                    global_embedding=global_embedding,
-                                    h_order=emb_out["order"][abs_f : abs_f + 1],
-                                    h_templates=emb_out["template"][tpl_ptr[local_k] : tpl_ptr[local_k + 1]],
-                                )
-                            else:
-                                abs_s = sub_ptr[local_k] + int(item["sub_idx"])
-                                distribution, _ = self._distribution_from_encoded(
-                                    item,
-                                    global_embedding=global_embedding,
-                                    h_batch=emb_out["subbatch"][abs_s : abs_s + 1],
-                                    h_slots=emb_out["slot"][slot_ptr[local_k] : slot_ptr[local_k + 1]],
-                                )
-                        else:
-                            embeddings, global_embedding = emb_out[local_k]
-                            if item["decision_type"] == SPLIT_ACTION:
-                                f_idx = int(item["frontier_idx"])
-                                distribution, _ = self._distribution_from_encoded(
-                                    item,
-                                    global_embedding=global_embedding,
-                                    h_order=embeddings["order"][f_idx : f_idx + 1],
-                                    h_templates=embeddings["template"],
-                                )
-                            else:
-                                s_idx = int(item["sub_idx"])
-                                distribution, _ = self._distribution_from_encoded(
-                                    item,
-                                    global_embedding=global_embedding,
-                                    h_batch=embeddings["subbatch"][s_idx : s_idx + 1],
-                                    h_slots=embeddings["slot"],
-                                )
-                        action = torch.tensor(item["action_idx"], dtype=torch.long, device=self.device)
-                        new_log_prob = distribution.log_prob(action)
-                        ratio = torch.exp(new_log_prob - old_log_probs[index])
-                        if not torch.isfinite(ratio):
-                            raise FloatingPointError("Non-finite SingleActor PPO probability ratio.")
-                        surrogate_1 = ratio * advantages[index]
-                        surrogate_2 = torch.clamp(
-                            ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps
-                        ) * advantages[index]
-                        sample_policy_loss = -torch.min(surrogate_1, surrogate_2)
-                        sample_entropy = distribution.entropy()
-                        decision_type = item["decision_type"]
-                        ratio_value = float(ratio.detach().item())
-                        kl_value = float(
-                            0.5 * (old_log_probs[index] - new_log_prob).pow(2).detach().item()
-                        )
-                        clipped_value = float(
-                            ratio_value < 1.0 - self.clip_eps
-                            or ratio_value > 1.0 + self.clip_eps
-                        )
-
-                        policy_loss = policy_loss + sample_policy_loss
-                        entropy_loss_by_type[decision_type] = (
-                            entropy_loss_by_type[decision_type] - sample_entropy
-                        )
-                        entropy_count_by_type[decision_type] += 1
-                        if decision_type == SPLIT_ACTION:
-                            n_valid_act = sum(
-                                1 for t in item["templates"] if item["template_mask"].get(t, 0) == 1
-                            )
-                            if n_valid_act >= 2:
-                                norm_entropy_sum_by_type[decision_type] += (
-                                    float(sample_entropy.detach().item()) / math.log(n_valid_act)
-                                )
-                                norm_entropy_count_by_type[decision_type] += 1
-                        elif decision_type == PLACEMENT_ACTION:
-                            n_valid_act = len(item["valid_slots"])
-                            if n_valid_act >= 2:
-                                norm_entropy_sum_by_type[decision_type] += (
-                                    float(sample_entropy.detach().item()) / math.log(n_valid_act)
-                                )
-                                norm_entropy_count_by_type[decision_type] += 1
-                        mb_ratios.append(ratio_value)
-                        mb_clipped.append(clipped_value)
-                        mb_kls.append(kl_value)
-                        diagnostics = mb_type_diag[decision_type]
-                        diagnostics["evaluations"] += 1.0
-                        diagnostics["policy_loss_sum"] += float(sample_policy_loss.detach().item())
-                        diagnostics["entropy_sum"] += float(sample_entropy.detach().item())
-                        diagnostics["kl_sum"] += kl_value
-                        diagnostics["clip_sum"] += clipped_value
-                        diagnostics["ratio_sum"] += ratio_value
-
-                    size = max(1, len(indices))
-                    recent_kl = float(sum(mb_kls) / max(1, len(mb_kls))) if mb_kls else 0.0
-                    if recent_kl > self.max_kl:
-                        stopped = True
-                        aborted_first_kl = recent_kl if (epoch == 0 and processed_count == 0) else None
-                        break
-
-                    policy_loss = policy_loss / size
-                    entropy_loss = sum(entropy_loss_by_type.values()) / size
-                    entropy_regularizer = torch.tensor(0.0, device=self.device)
-                    mb_adaptive_entropies: List[Tuple[str, float]] = []
-                    for decision_type in (SPLIT_ACTION, PLACEMENT_ACTION):
-                        type_count = entropy_count_by_type[decision_type]
-                        if type_count <= 0:
-                            continue
-                        norm_count = norm_entropy_count_by_type[decision_type]
-                        mean_norm_ent = (
-                            norm_entropy_sum_by_type[decision_type] / norm_count
-                            if norm_count > 0
-                            else None
-                        )
-                        adaptive_entropy = self.adaptive_entropy_coefficient(
-                            decision_type,
-                            mean_norm_ent,
-                        )
-                        mb_adaptive_entropies.append((decision_type, adaptive_entropy))
-                        entropy_regularizer = entropy_regularizer + (
-                            adaptive_entropy
-                            * entropy_loss_by_type[decision_type]
-                            / size
-                        )
-                    actor_loss = policy_loss + entropy_regularizer
-                    self.optimizer_actor.zero_grad()
-                    actor_loss.backward()
-                    actor_norm = nn.utils.clip_grad_norm_(self.actor_params, self.max_grad_norm)
-                    if torch.isfinite(torch.as_tensor(actor_norm)):
-                        self.optimizer_actor.step()
-                        actor_optimizer_steps += 1
-                    actor_norms.append(float(torch.as_tensor(actor_norm).item()))
-                    mini_batches_processed += 1
-                    for decision_type, adaptive_entropy in mb_adaptive_entropies:
-                        adaptive_entropy_values[decision_type].append(adaptive_entropy)
-                    ratios.extend(mb_ratios)
-                    clipped.extend(mb_clipped)
-                    kls.extend(mb_kls)
-                    for decision_type, mb_vals in mb_type_diag.items():
-                        for key, val in mb_vals.items():
-                            type_diagnostics[decision_type][key] += val
-                    policy_loss_sum += float(policy_loss.item()) * size
-                    entropy_loss_sum += float(entropy_loss.item()) * size
-                    processed_count += size
-
-            policy_total = policy_loss_sum / max(1, processed_count)
-            entropy_total = entropy_loss_sum / max(1, processed_count)
-
-            g_batch, h_order_batch, h_batch = self._current_critic_inputs()
-            values = self.shared_critic(
-                g_batch.detach(), h_order_batch.detach(), h_batch.detach()
-            ).squeeze(-1)
-            value_loss = F.smooth_l1_loss(values, returns, beta=1.0)
-            loss_tp_val = float(value_loss.item())
-            if value_loss.requires_grad:
-                self.optimizer_critic.zero_grad()
-                (self.c_val * value_loss).backward()
-                critic_norm = nn.utils.clip_grad_norm_(self.critic_params, self.max_grad_norm)
-                if torch.isfinite(torch.as_tensor(critic_norm)):
-                    self.optimizer_critic.step()
-                    critic_optimizer_steps += 1
-                critic_norms.append(float(torch.as_tensor(critic_norm).item()))
+            loss_tp_val, critic_norm_val, critic_stepped = self._run_critic_epoch(returns)
+            critic_norms = [critic_norm_val] if critic_norm_val is not None else []
+            if critic_stepped:
+                critic_optimizer_steps += 1
 
             mean_kl = (
                 float(sum(kls) / len(kls))
@@ -832,7 +875,7 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
                 "processed_transition_evaluations": float(
                     processed_transition_evaluations
                 ),
-                # Compatibility keys for the experiment logger.
+                # Standard logger fields for unified training/evaluation reporting.
                 "m_policy_loss": policy_total,
                 "m_val_loss": loss_tp_val,
                 "m_clip_fraction": float(sum(clipped) / len(clipped)) if clipped else 0.0,
@@ -851,9 +894,6 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
 
         self.rollout_buffer.reset()
         return last_metrics
-
-    def step_entropy_anneal(self, factor: float = 0.9997, min_ent: float = 0.0005):
-        self.c_ent = max(float(min_ent), self.c_ent * float(factor))
 
     def set_lr_multiplier(self, multiplier: float) -> None:
         value = max(0.01, min(1.0, float(multiplier)))
@@ -875,16 +915,11 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
             "event_reward_assignment": SINGLE_ACTOR_EVENT_REWARD_ASSIGNMENT,
             "objective_weighting": SINGLE_ACTOR_OBJECTIVE_WEIGHTING,
         }
-        for source_name, source in (
-            ("checkpoint_contract", contract_meta),
-            ("extra_meta", external_meta),
-        ):
-            for key, expected in authoritative_identity.items():
-                if key in source and source[key] != expected:
-                    raise ValueError(
-                        f"{source_name} cannot override AD-HG-SAPPO identity field {key!r}: "
-                        f"received {source[key]!r}, expected {expected!r}."
-                    )
+        self._check_authoritative_identity(
+            [("checkpoint_contract", contract_meta), ("extra_meta", external_meta)],
+            authoritative_identity,
+            "AD-HG-SAPPO",
+        )
         protected_contract_fields = (
             "stage",
             "seed",
@@ -903,12 +938,6 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
                     f"extra_meta conflicts with checkpoint_contract field {key!r}: "
                     f"{external_meta[key]!r} != {contract_meta[key]!r}."
                 )
-        cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-        try:
-            import numpy as np
-            numpy_rng = np.random.get_state()
-        except ImportError:
-            numpy_rng = None
         payload: Dict[str, Any] = {
             "format_version": SINGLE_ACTOR_CHECKPOINT_FORMAT_VERSION,
             "initial_solution_builder_version": INITIAL_SOLUTION_BUILDER_VERSION,
@@ -940,30 +969,12 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
             "shared_critic": self.shared_critic.state_dict(),
             "optimizer_actor": self.optimizer_actor.state_dict(),
             "optimizer_critic": self.optimizer_critic.state_dict(),
-            "python_rng": random.getstate(),
-            "numpy_rng": numpy_rng,
-            "torch_rng": torch.get_rng_state(),
-            "cuda_rng": cuda_rng,
+            **self._capture_rng_payload(),
         }
         payload.update(external_meta)
         payload.update(contract_meta)
         payload.update(authoritative_identity)
-        tmp_path = filepath + ".tmp"
-        for attempt in range(3):
-            try:
-                torch.save(payload, tmp_path)
-                os.replace(tmp_path, filepath)
-                break
-            except (PermissionError, OSError):
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                if attempt == 2:
-                    raise
-                time.sleep(0.15)
-        return filepath
+        return self._atomic_torch_save(payload, filepath)
 
     def load_checkpoint(
         self,
@@ -974,10 +985,7 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
         filepath = os.path.abspath(filepath)
         if not os.path.isfile(filepath):
             raise FileNotFoundError(f"SingleActor checkpoint does not exist: {filepath}")
-        try:
-            payload = torch.load(filepath, map_location=self.device, weights_only=False)
-        except TypeError:
-            payload = torch.load(filepath, map_location=self.device)
+        payload = self._load_torch_payload(filepath, self.device)
         if payload.get("method_id") != SINGLE_ACTOR_METHOD_ID:
             raise ValueError("Checkpoint is not an AD-HG-SAPPO single-Actor checkpoint.")
         if payload.get("code_id") != SINGLE_ACTOR_CODE_ID:
@@ -988,25 +996,16 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
             raise ValueError("Checkpoint does not use the current shared-Actor LR semantics.")
         if payload.get("entropy_regularization") != SINGLE_ACTOR_ENTROPY_REGULARIZATION:
             raise ValueError("Checkpoint does not use the current type-conditioned entropy contract.")
-        if payload.get("graph_schema_version") != GRAPH_SCHEMA_VERSION:
-            raise ValueError("Checkpoint graph schema is incompatible with the current project.")
-        if payload.get("template_encoding_version") != TEMPLATE_ENCODING_VERSION:
-            raise ValueError(
-                f"Checkpoint template_encoding_version {payload.get('template_encoding_version')!r} "
-                f"is incompatible with current {TEMPLATE_ENCODING_VERSION!r}. Old checkpoints with feature collisions are prohibited."
-            )
-        if payload.get("format_version") != SINGLE_ACTOR_CHECKPOINT_FORMAT_VERSION:
-            raise ValueError("AD-HG-SAPPO checkpoint format is obsolete; old checkpoints are forbidden.")
-        if payload.get("initial_solution_builder_version") != INITIAL_SOLUTION_BUILDER_VERSION:
-            raise ValueError(
-                "AD-HG-SAPPO checkpoint initial-solution contract is obsolete; retrain from scratch."
-            )
-        if payload.get("initial_solution_dispatch_rule") != INITIAL_SOLUTION_DISPATCH_RULE:
-            raise ValueError(
-                "AD-HG-SAPPO checkpoint initial dispatch rule is obsolete; only SPT is allowed."
-            )
-        if payload.get("reward_contract_version") not in (None, REWARD_CONTRACT_VERSION):
-            raise ValueError("AD-HG-SAPPO checkpoint reward contract is obsolete.")
+        self._validate_base_checkpoint_contract(
+            payload,
+            expected_format_version=SINGLE_ACTOR_CHECKPOINT_FORMAT_VERSION,
+            expected_graph_schema=GRAPH_SCHEMA_VERSION,
+            expected_template_encoding=TEMPLATE_ENCODING_VERSION,
+            expected_init_builder=INITIAL_SOLUTION_BUILDER_VERSION,
+            expected_init_rule=INITIAL_SOLUTION_DISPATCH_RULE,
+            expected_reward_contract=REWARD_CONTRACT_VERSION,
+            label="AD-HG-SAPPO",
+        )
         required = ("hgnn", "single_actor_policy", "shared_critic")
         missing = [key for key in required if key not in payload]
         if missing:
@@ -1026,26 +1025,6 @@ class SingleActorPPOTrainer(BaseGraphPPOTrainer):
             if payload.get("optimizer_critic") is not None:
                 self.optimizer_critic.load_state_dict(payload["optimizer_critic"])
         if restore_rng:
-            if payload.get("python_rng") is not None:
-                random.setstate(payload["python_rng"])
-            if payload.get("numpy_rng") is not None:
-                try:
-                    import numpy as np
-                    np.random.set_state(payload["numpy_rng"])
-                except ImportError:
-                    pass
-            if payload.get("torch_rng") is not None:
-                torch_rng = payload["torch_rng"]
-                if isinstance(torch_rng, torch.Tensor):
-                    torch_rng = torch_rng.detach().cpu().to(dtype=torch.uint8)
-                torch.set_rng_state(torch_rng)
-            if payload.get("cuda_rng") is not None and torch.cuda.is_available():
-                cuda_rng = [
-                    state.detach().cpu().to(dtype=torch.uint8)
-                    if isinstance(state, torch.Tensor)
-                    else state
-                    for state in payload["cuda_rng"]
-                ]
-                torch.cuda.set_rng_state_all(cuda_rng)
+            self._restore_rng_payload(payload)
         return payload
 

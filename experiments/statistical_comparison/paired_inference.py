@@ -8,17 +8,8 @@ from typing import Sequence
 import numpy as np
 from scipy import stats
 
+from common.stats_utils import holm_adjust
 from .prepare_panel import MAIN, METHODS
-
-
-def holm_adjust(p_values: list[float]) -> list[float]:
-    order = sorted(range(len(p_values)), key=lambda i: p_values[i])
-    adjusted = [0.0] * len(p_values)
-    maximum = 0.0
-    for rank, index in enumerate(order):
-        maximum = max(maximum, min(1.0, (len(order) - rank) * p_values[index]))
-        adjusted[index] = maximum
-    return adjusted
 
 
 def compare_main(panel: list[dict], alpha: float = .05):

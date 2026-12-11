@@ -21,8 +21,8 @@ import copy
 import math
 import os
 import sys
-from dataclasses import dataclass, field, replace
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENVIRONMENT_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", "environment"))
@@ -42,7 +42,7 @@ from data_models import (  # noqa: E402
     allocate_uid,
 )
 from eligibility_builder import ALL_MACHINES  # noqa: E402
-from partition_template_generator import DEFAULT_TEMPLATE_MODE, generate_partition_templates  # noqa: E402
+from partition_template_generator import DEFAULT_TEMPLATE_MODE  # noqa: E402
 from solution_lifecycle import (  # noqa: E402
     create_empty_solution,
     normalize_solution,
@@ -80,7 +80,7 @@ class FreezeSnapshot:
 class DynamicRescheduleContext:
     """一次事件触发后交给两个 Actor 的只读语义上下文。"""
 
-    event: DynamicEvent
+    event: DynamicInsertEvent
     event_time: float
     base_solution: Solution
     orders: Dict[str, Order]
@@ -245,7 +245,7 @@ class RescheduleTransaction:
                 )
 
 
-        # 稳定补集结构签名校验 (式 10): 所属机台、订单、叠数及机台内相对次序不变
+        # 稳定补集结构签名校验: 所属机台、订单、叠数及机台内相对次序不变
         if self.context.stable_signature:
             from scope_selector import compute_stable_signature
             cand_stable_sig = compute_stable_signature(candidate, self.context.stable_uids)
@@ -504,7 +504,7 @@ class ReallocationTransaction:
                 continue
             if mid not in order.eligible_machines or machine.spindles < batch.stack_count:
                 continue
-            # 严格依据参数规范 1.6/4.6 节：允许受影响批次进入冻结前缀之后的所有合法槽位，
+            # 允许受影响批次进入冻结前缀之后的所有合法槽位，
             # 插入操作保持稳定补集批次间的相对先后顺序（拓扑不变），由解码器重新计算时间。
             tail = self._frozen_tail(mid)
             valid.extend((mid, pos) for pos in range(tail, len(queue.batches) + 1))
@@ -550,7 +550,7 @@ class ReallocationTransaction:
         try:
             self._validate_complete_coverage()
             normalize_solution(self.snapshot)
-            # 统一物理解码：仅真正冻结的批次传入 frozen_uids；稳定补集时间由式 (16) 重新递推
+            # 统一物理解码：仅真正冻结的批次传入 frozen_uids；稳定补集时间由最早开工公式重新递推
             full_decode(
                 self.snapshot,
                 self.context.orders,
@@ -582,7 +582,7 @@ class DynamicEventManager:
         self,
         pool_type: str,
         initial_orders: Sequence[Order],
-        events: Sequence[DynamicEvent] = (),
+        events: Sequence[DynamicInsertEvent] = (),
         initial_solution: Optional[Solution] = None,
         machines_dict: Dict[str, Machine] = ALL_MACHINES,
         setup_started_uids: Iterable[int] = (),
@@ -611,7 +611,7 @@ class DynamicEventManager:
         self.initial_orders = list(initial_orders)
         self._validate_orders(self.initial_orders)
         self._validate_events(events)
-        self.events: Tuple[DynamicEvent, ...] = tuple(
+        self.events: Tuple[DynamicInsertEvent, ...] = tuple(
             sorted(events, key=lambda e: (self._event_time(e), self._event_id(e)))
         )
         self._event_by_id = {self._event_id(e): e for e in self.events}
@@ -639,7 +639,7 @@ class DynamicEventManager:
                     f"订单 {order.order_id} 所属资源池 {order.pool_type} 与管理器 {self.pool_type} 不一致。"
                 )
 
-    def _validate_events(self, events: Sequence[DynamicEvent]) -> None:
+    def _validate_events(self, events: Sequence[DynamicInsertEvent]) -> None:
         event_ids: Set[str] = set()
         order_ids = {o.order_id for o in self.initial_orders}
         for event in events:
@@ -660,11 +660,11 @@ class DynamicEventManager:
             order_ids.add(event.order.order_id)
 
     @staticmethod
-    def _event_id(event: DynamicEvent) -> str:
+    def _event_id(event: DynamicInsertEvent) -> str:
         return event.event_id
 
     @staticmethod
-    def _event_time(event: DynamicEvent) -> float:
+    def _event_time(event: DynamicInsertEvent) -> float:
         return float(event.actual_arrival_time)
 
     def _initial_solution_cache_key(self) -> Tuple[object, ...]:
@@ -1041,7 +1041,7 @@ class DynamicEventManager:
                 for stack_count in candidate_template
             ]
 
-        # 决策域子批确定性放置顺序（严格对齐参数规范 3.2 节与算法 1 第 6 步）：
+        # 决策域子批确定性放置顺序：
         # 1. 新订单子批先于受影响旧批次进入待放置序列；
         # 2. 订单间按业务优先级、释放时刻、交期 EDD、订单 ID 稳定排序；
         # 3. 同订单内按批次大小 q_b 降序；UID 升序决胜。

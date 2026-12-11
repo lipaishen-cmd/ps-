@@ -90,12 +90,12 @@ class OptionTransaction:
     def get_valid_slots_for_batch(self, batch: Batch) -> List[Tuple[str, int]]:
         """
         获取当前子批在当前解快照中的所有合法插入插槽 (machine_id, slot_pos)。
-        
-        硬判据（冻结项 3）：
+
+        硬判据:
           1. 机床与当前资源池同池；
           2. 机床在订单合格机床列表 eligible_machines 中；
           3. 机床主轴容量 C_m >= batch.stack_count；
-          4. slot_pos in [0, len(queue)]。
+          4. slot_pos 位于冻结前缀之后至队尾。
         """
         valid_slots: List[Tuple[str, int]] = []
         for mid, queue in self.snapshot.machine_queues.items():

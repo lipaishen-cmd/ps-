@@ -6,8 +6,6 @@ No solver run is started by the `report` subcommand.
 from __future__ import annotations
 
 import argparse
-import csv
-import hashlib
 import json
 import math
 import os
@@ -21,6 +19,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from common.io_utils import (
+    parse_bool as as_bool,
+    read_csv_rows as read_csv,
+    read_json,
+    sha256_file as sha256,
+    write_csv_rows as write_csv,
+    write_json_atomic as write_json,
+)
+
 OUT_ROOT = ROOT / "result" / "耗时与效率" / "决策与训练耗时"
 METHODS = ("AD-HG-DAPPO", "S_BASE", "FIFO", "SPT", "LPT", "EDD", "ECT",
            "IG-1x", "IG-10x", "AD-HG-SAPPO")
@@ -28,46 +38,10 @@ RULES = ("S_BASE", "FIFO", "SPT", "LPT", "EDD", "ECT")
 BOUNDARY = "event_trigger_to_validated_atomic_commit"
 
 
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def read_json(path: Path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
-def read_csv(path: Path):
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        return list(csv.DictReader(stream))
-
-
-def write_csv(path: Path, rows: list[dict]):
-    fields = list(dict.fromkeys(key for row in rows for key in row))
-    with path.open("w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def write_json(path: Path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8")
-
-
 def new_dir(path: str | None, tag: str) -> Path:
     target = Path(path).resolve() if path else OUT_ROOT / (tag + "_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
     target.mkdir(parents=True, exist_ok=False)
     return target
-
-
-def as_bool(value) -> bool:
-    if isinstance(value, bool):
-        return value
-    if str(value).strip().lower() in ("true", "1", "yes"):
-        return True
-    if str(value).strip().lower() in ("false", "0", "no"):
-        return False
-    raise ValueError(f"Invalid boolean: {value!r}")
 
 
 def scenario_index():
