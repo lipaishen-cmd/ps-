@@ -21,7 +21,6 @@ from experiments.statistical_comparison.prepare_panel import (
 from experiments.statistical_comparison.paired_inference import (
     compare_main, friedman_nemenyi, stage_descriptives,
 )
-from experiments.statistical_comparison.critical_difference import draw_cd
 
 OUT_ROOT = ROOT / "result" / "统计检验" / "测试集配对比较"
 
@@ -45,15 +44,15 @@ def seeds_from_text(value: str):
     seeds = tuple(int(token.strip()) for token in value.split(","))
     if not seeds or any(seed < 1 for seed in seeds) or len(set(seeds)) != len(seeds):
         raise ValueError("Training seeds must be unique positive integers")
-    if len(seeds) not in (1, 3):
-        raise ValueError("Use the full three-seed protocol or the documented single-run fallback")
+    if len(seeds) not in (1, 3, 5):
+        raise ValueError("Use the 3-seed, 5-seed protocol, or single-run fallback")
     return seeds
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", action="append", required=True,
-                        help="Canonical evaluation CSV, scope_eval.csv, ig_runs.csv, or rule_replay.json; repeat")
+                        help="Canonical evaluation CSV, ig_runs.csv, or rule_replay.json; repeat")
     parser.add_argument("--seeds", default="1,2,3", help="Best-checkpoint seeds: default 1,2,3; 1 is single-run fallback")
     parser.add_argument("--alpha", type=float, default=.05)
     parser.add_argument("--output", help="New output directory; existing directory is rejected")
@@ -77,13 +76,15 @@ def main(argv=None):
         for stage in (1, 2, 3)])
     write_csv(folder / "panel_diagnostic.csv", panel)
     scripts = [Path(__file__), Path(__file__).with_name("prepare_panel.py"),
-               Path(__file__).with_name("paired_inference.py"),
-               Path(__file__).with_name("critical_difference.py")]
+               Path(__file__).with_name("paired_inference.py")]
     import scipy
+    seed_protocol = (
+        "five_seed" if len(seeds) == 5 else ("three_seed" if len(seeds) == 3 else "single_run_fallback")
+    )
     manifest = {"schema": "paired_test_comparison_v1", "scenario_index_sha256": index_hash,
                 "sources": sources, "script_sha256": {p.name: sha256(p) for p in scripts},
                 "scipy": scipy.__version__, "training_seeds": seeds,
-                "seed_protocol": "three_seed" if len(seeds) == 3 else "single_run_fallback",
+                "seed_protocol": seed_protocol,
                 "alpha": args.alpha, "methods": METHODS,
                 "data_status": "PRE_FORMAL_ONLY_PROXY_DATA",
                 "sample_unit": "one registered test scenario; seed/restart Cmax averaged within scenario",
@@ -100,12 +101,14 @@ def main(argv=None):
 
     comparisons = compare_main(panel, alpha=args.alpha)
     friedman, ranks = friedman_nemenyi(panel, alpha=args.alpha)
+    unique_methods = tuple(m for m in METHODS if m != "DEPLOYABLE_BEST_RULE")
+    friedman_unique, ranks_unique = friedman_nemenyi(panel, alpha=args.alpha, methods=unique_methods)
+    friedman["unique_algorithms_without_deployable_duplicate"] = friedman_unique
     write_csv(folder / "paired_comparisons.csv", comparisons)
     write_csv(folder / "stage_descriptive.csv", stage_descriptives(panel))
     write_csv(folder / "average_ranks.csv", ranks)
+    write_csv(folder / "average_ranks_unique_methods.csv", ranks_unique)
     write_json(folder / "friedman_nemenyi.json", friedman)
-    draw_cd(ranks, friedman, folder / "critical_difference.svg")
-    draw_cd(ranks, friedman, folder / "critical_difference.png")
     manifest["status"] = "COMPLETE_TEST_PANEL"
     manifest["wilcoxon"] = {"alternative": "two-sided", "zero_method": "wilcox",
                             "difference_round_decimals": 9,

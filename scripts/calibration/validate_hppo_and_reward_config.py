@@ -19,8 +19,8 @@ if hasattr(sys.stdout, "reconfigure"):
 
 THIS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = THIS_DIR.parents[1]
-LAYER5_DIR = PROJECT_ROOT / "agent"
-for path in (PROJECT_ROOT, LAYER5_DIR):
+AGENT_DIR = PROJECT_ROOT / "agent"
+for path in (PROJECT_ROOT, AGENT_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
@@ -41,6 +41,8 @@ EXPECTED = {
     "split_lr": 3e-4,
     "placement_lr": 1.5e-4,
     "kappa_R": 10.0,
+    "template_mode": "exact_dominance",
+    "scope_mode": "causal_physics",
 }
 
 
@@ -66,6 +68,8 @@ def validate_hppo_configuration_contract() -> Dict[str, Any]:
             "ppo_epochs",
             "target_kl",
             "max_kl",
+            "template_mode",
+            "scope_mode",
         )
     }
     observed["kappa_R"] = _default(reward_sig, "kappa_r")

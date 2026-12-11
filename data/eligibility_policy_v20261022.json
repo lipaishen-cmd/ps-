@@ -1,0 +1,45 @@
+{
+  "policy_id": "PCB_DYNAMIC_GRADE_TO_MACHINE_V20261022",
+  "policy_version": "1.0.0",
+  "scope": "Current active Pool-D dynamic contract; Pool-B is retained as a separately isolated physical pool.",
+  "drill_grade_to_machine": {
+    "S": [
+      "D1"
+    ],
+    "S/A": [
+      "D1",
+      "D2",
+      "D3"
+    ],
+    "S/A/B": [
+      "D1",
+      "D2",
+      "D3",
+      "D4",
+      "D5",
+      "D6"
+    ],
+    "S/A/B/C": [
+      "D1",
+      "D2",
+      "D3",
+      "D4",
+      "D5",
+      "D6",
+      "D7",
+      "D8"
+    ]
+  },
+  "backdrill_eligible_machines": [
+    "B1",
+    "B2"
+  ],
+  "exact_machine_assignment": "A single Pool-D machine ID or a comma-separated Pool-D machine-ID list is an exact eligibility restriction.",
+  "unknown_or_empty_drill_grade": "REJECT",
+  "provenance": {
+    "source_field": "使用的钻机等级/或指定机台",
+    "mapping_authority": "eligibility_builder.py::_GRADE_MAP synchronized with this frozen policy file",
+    "confirmation_status": "CONFIRMED_FOR_ACTIVE_PRE_FORMAL_DYNAMIC_CONTRACT",
+    "confirmed_on": "2026-10-22"
+  }
+}

@@ -21,9 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_ROOT = ROOT / "result" / "耗时实验" / "决策与训练耗时"
+OUT_ROOT = ROOT / "result" / "耗时与效率" / "决策与训练耗时"
 METHODS = ("AD-HG-DAPPO", "S_BASE", "FIFO", "SPT", "LPT", "EDD", "ECT",
-           "IG-10x", "IG-5s", "AD-HG-SAPPO")
+           "IG-1x", "IG-10x", "AD-HG-SAPPO")
 RULES = ("S_BASE", "FIFO", "SPT", "LPT", "EDD", "ECT")
 BOUNDARY = "event_trigger_to_validated_atomic_commit"
 
@@ -146,7 +146,7 @@ def benchmark_rules(args):
 def event_rows(path: Path, index: dict, index_hash: str):
     """Accept only event-level, trigger-to-commit evidence with a known source schema."""
     name = path.name
-    if name not in ("scope_events.csv", "ig_events.csv", "main_event_times.csv",
+    if name not in ("ig_events.csv", "main_event_times.csv",
                     "rule_event_times.csv", "event_decisions.csv"):
         raise ValueError(f"Unsupported event source: {path}")
     manifest_path = path.with_suffix(".meta.json") if name == "main_event_times.csv" else path.parent / "run_manifest.json"
@@ -168,34 +168,28 @@ def event_rows(path: Path, index: dict, index_hash: str):
     if name != "main_event_times.csv" and meta.get("scenario_index_sha256") != index_hash:
         raise ValueError(f"Scenario index hash mismatch: {path}")
     run_map = {}
-    scope_map = {}
+    run_seed_map = {}
     if name == "ig_events.csv":
         for run in read_csv(path.parent / "ig_runs.csv"):
-            run_map[(run["scenario_id"], run["budget_tag"], run["restart_seed"])] = run
-    if name == "scope_events.csv":
-        for run in read_csv(path.parent / "scope_eval.csv"):
-            scope_map[(run["scenario_id"], run["method_id"], run["scope_variant"])] = run
+            if run.get("restart") not in (None, ""):
+                run_map[(run["scenario_id"], run["budget_tag"], str(run["restart"]))] = run
+            if run.get("restart_seed") not in (None, ""):
+                run_seed_map[(run["scenario_id"], run["budget_tag"], str(run["restart_seed"]))] = run
     normalized = []
     for row in read_csv(path):
-        if name == "scope_events.csv" and row["scope_variant"] != "default":
-            continue  # Ordinary k_scope=8 method only; exclude range ablations.
         if name == "ig_events.csv":
             method = "IG-" + row["budget_tag"]
             restart = str(row["restart"])
-            run = run_map.get((row["scenario_id"], row["budget_tag"], restart))
+            run = run_map.get((row["scenario_id"], row["budget_tag"], restart)) or run_seed_map.get(
+                (row["scenario_id"], row["budget_tag"], restart)
+            )
             if not run or run["run_kind"] != "budgeted":
                 raise ValueError("IG event has no matching formal-budget restart")
             completed = as_bool(run["completed"])
         else:
             method = row.get("method_id") or meta.get("method_id")
             restart = str(row.get("restart") or "1")
-            if name == "scope_events.csv":
-                run = scope_map.get((row["scenario_id"], method, row["scope_variant"]))
-                if run is None:
-                    raise ValueError("L7 event has no matching scenario replay")
-                completed = as_bool(run["completed"])
-            else:
-                completed = as_bool(row["completed"])
+            completed = as_bool(row["completed"])
         if method not in METHODS:
             raise ValueError(f"Unknown runtime-report method: {method}")
         stage = int(row["stage"])
@@ -218,7 +212,7 @@ def event_rows(path: Path, index: dict, index_hash: str):
                            else (True if method == "AD-HG-DAPPO" else None)),
             "source": str(path.resolve())})
     if not normalized:
-        raise ValueError(f"No eligible test/default-scope event rows: {path}")
+        raise ValueError(f"No eligible test event rows: {path}")
     return normalized, {"path": str(path.resolve()), "sha256": sha256(path),
         "metadata_path": str(manifest_path.resolve()), "metadata_sha256": sha256(manifest_path),
         "machine": meta.get("machine") or {"device": meta.get("device", "unknown")}}

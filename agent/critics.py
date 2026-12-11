@@ -1,7 +1,7 @@
 """
 critics.py
 ==========
-双时间尺度状态价值 Critic 网络（规范第 12 章、第 18.3 节第七阶段）
+双时间尺度状态价值 Critic 网络（SharedValueCritic）。
 
 功能说明：
   1. SharedValueCritic: 用统一定长输入同时评估宏观/微观状态价值。
@@ -29,16 +29,28 @@ class SharedValueCritic(nn.Module):
         d_order: int = 64,
         d_batch: int = 64,
         d_hidden: int = 64,
+        dual_heads: bool = False,
     ):
         super().__init__()
         self.d_batch = d_batch
-        self.net = nn.Sequential(
-            nn.Linear(d_g + d_order + d_batch, d_hidden),
-            nn.ReLU(),
-            nn.Linear(d_hidden, d_hidden),
-            nn.ReLU(),
-            nn.Linear(d_hidden, 1),
-        )
+        self.dual_heads = bool(dual_heads)
+        if self.dual_heads:
+            self.trunk = nn.Sequential(
+                nn.Linear(d_g + d_order + d_batch, d_hidden),
+                nn.ReLU(),
+                nn.Linear(d_hidden, d_hidden),
+                nn.ReLU(),
+            )
+            self.macro_head = nn.Linear(d_hidden, 1)
+            self.micro_head = nn.Linear(d_hidden, 1)
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(d_g + d_order + d_batch, d_hidden),
+                nn.ReLU(),
+                nn.Linear(d_hidden, d_hidden),
+                nn.ReLU(),
+                nn.Linear(d_hidden, 1),
+            )
 
     def forward(
         self,
@@ -50,13 +62,27 @@ class SharedValueCritic(nn.Module):
         ``h_batch=None`` 表示 Manager 宏观决策时刻；否则表示 Worker 微观时刻。
         ``g``/``h_order`` 支持形状 ``[B, d]``，单样本也保持批维度。
         """
+        is_macro = h_batch is None
+        if g.ndim == 1:
+            g = g.unsqueeze(0)
+        if h_order.ndim == 1:
+            h_order = h_order.unsqueeze(0)
+        if g.is_inference():
+            g = g.clone()
+        if h_order.is_inference():
+            h_order = h_order.clone()
         if h_batch is None:
             h_batch = torch.zeros(
                 (g.shape[0], self.d_batch),
                 dtype=g.dtype,
                 device=g.device,
             )
+        elif h_batch.is_inference():
+            h_batch = h_batch.clone()
         if h_batch.ndim == 1:
             h_batch = h_batch.unsqueeze(0)
         inp = torch.cat([g, h_order, h_batch], dim=-1)
+        if self.dual_heads:
+            feat = self.trunk(inp)
+            return self.macro_head(feat) if is_macro else self.micro_head(feat)
         return self.net(inp)

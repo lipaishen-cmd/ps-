@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional
 
 # 动态引入第 1 层基础模块
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -80,20 +80,17 @@ def decode_machine(
 
         # 1. 冻结判定：若批次属于明确的冻结集合，原样保持物理时序不变
         if frozen_set is not None and batch.u_id in frozen_set:
+            if batch.finish_time <= 0.0:
+                raise ValueError(
+                    f"冻结批次 u_id={batch.u_id} 在机器 {machine.machine_id} 尚未解码 (finish_time={batch.finish_time})。"
+                )
+            if batch.start_time < current_time - 1e-6:
+                raise ValueError(
+                    f"冻结批次 u_id={batch.u_id} 在机器 {machine.machine_id} 时序重叠："
+                    f"start_time={batch.start_time:.4f} < prev_finish={current_time:.4f}。"
+                )
             prefix_cache.append(float(batch.finish_time))
-            current_time = float(batch.finish_time)
-            prev_order_id = batch.order_id
-            continue
-
-        # 未显式传入 frozen_uids 时，事件前已完工批次仍视为冻结
-        if (
-            frozen_set is None
-            and event_time > 0.0
-            and batch.finish_time > 0.0
-            and batch.finish_time <= event_time + 1e-9
-        ):
-            prefix_cache.append(float(batch.finish_time))
-            current_time = float(batch.finish_time)
+            current_time = max(current_time, float(batch.finish_time))
             prev_order_id = batch.order_id
             continue
 
@@ -104,6 +101,27 @@ def decode_machine(
             curr_order_id=batch.order_id,
             is_first_batch=is_first,
         )
+
+        # 未显式传入 frozen_uids 时，仅当单机前序完工不晚于 event_time 且不违背非重叠约束时才视为自动冻结
+        if (
+            frozen_set is None
+            and event_time > 0.0
+            and batch.finish_time > 0.0
+            and batch.start_time >= current_time - 1e-6
+            and (
+                batch.finish_time <= event_time + 1e-9
+                or batch.start_time <= event_time + 1e-9
+                or (
+                    current_time <= event_time + 1e-9
+                    and batch.finish_time > batch.start_time + 1e-9
+                    and (batch.start_time - s) <= event_time + 1e-9
+                )
+            )
+        ):
+            prefix_cache.append(float(batch.finish_time))
+            current_time = max(current_time, float(batch.finish_time))
+            prev_order_id = batch.order_id
+            continue
 
         # 3. 查询订单并调用工时模型计算加工时间
         order = orders_dict[batch.order_id]
@@ -129,7 +147,7 @@ def decode_machine(
         prev_order_id = batch.order_id
 
     queue.prefix_cache = prefix_cache
-    return current_time
+    return max(prefix_cache) if prefix_cache else 0.0
 
 
 def full_decode(

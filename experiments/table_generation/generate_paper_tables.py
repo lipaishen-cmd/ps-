@@ -1,10 +1,8 @@
 """Generate all manuscript tables and inline numbers from a single authoritative CSV.
 
-Enforces L1 (split separation), L2 (exact data-consistent counts), L3 (single
-source of truth; removes undefined cross-stage column), L5 (steady convergence
-indicators when val_curve.csv is available), and L10 (deployable best single
-rule selected strictly on train+val as primary reference, with Min Rule labeled
-as post-hoc envelope).
+Enforces split separation, exact data-consistent counts, single source of truth,
+steady convergence indicators when val_curve.csv is available, and deployable best
+single rule selected strictly on train+val (with Min Rule labeled as post-hoc envelope).
 """
 
 from __future__ import annotations
@@ -31,7 +29,7 @@ for directory in (THIS_DIR, ROOT):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
-from audit_anomalies import load_l3_config
+from table_common import load_table_config
 
 
 def _sha256(path: Path) -> str:
@@ -51,6 +49,10 @@ def _fmt(val: Optional[float], decimals: int = 2, signed: bool = False) -> str:
     if signed:
         return f"{val:+.{decimals}f}"
     return f"{val:.{decimals}f}"
+
+
+def _round_opt(val: Optional[float], decimals: int = 2) -> Optional[float]:
+    return round(float(val), decimals) if val is not None else None
 
 
 def win_tie_loss(
@@ -148,6 +150,7 @@ def _compute_val_convergence(val_curve_path: Optional[Path]) -> Dict[Tuple[int, 
             "final_val_cmax": final_val,
             "final_val_episode": float(final_ep),
             "episodes_to_within_1pct_final": ep_1pct,
+            "converged_without_degradation": float(final_val <= best_val * 1.01),
             "normalized_val_auc": auc,
         })
 
@@ -212,7 +215,7 @@ def _normalize_wide_rows(csv_path: Path, rules: Sequence[str]) -> List[Dict[str,
             **rule_vals,
         })
 
-    # Recompute deployable best rule strictly on train + val per stage (L10)
+    # Recompute deployable best rule strictly on train + val per stage
     deployable_by_stage: Dict[int, str] = {}
     for stage_num in sorted({row["stage_num"] for row in rows}):
         tv_rows = [row for row in rows if row["stage_num"] == stage_num and row["split_group"] in ("train", "val")]
@@ -280,6 +283,21 @@ def _ratio_imp(prop_mean: Optional[float], ref_mean: Optional[float]) -> Optiona
     return (ref_mean - prop_mean) / ref_mean * 100.0
 
 
+def _paired_ratio_imp(
+    prop_vals: Sequence[Optional[float]],
+    ref_vals: Sequence[Optional[float]],
+) -> Optional[float]:
+    """Compute relative ratio improvement strictly over jointly completed scenario pairs."""
+    pairs = [(float(p), float(r)) for p, r in zip(prop_vals, ref_vals) if p is not None and r is not None]
+    if not pairs:
+        return None
+    p_mean = statistics.mean(p for p, _ in pairs)
+    r_mean = statistics.mean(r for _, r in pairs)
+    if r_mean == 0.0:
+        return None
+    return (r_mean - p_mean) / r_mean * 100.0
+
+
 def generate_all_tables_from_csv(
     csv_path: Optional[str] = None,
     config_path: Optional[str] = None,
@@ -287,7 +305,7 @@ def generate_all_tables_from_csv(
     output_dir: Optional[str] = None,
     seed: int = 1,
 ) -> Dict[str, Any]:
-    config, config_sha = load_l3_config(config_path)
+    config, config_sha = load_table_config(config_path)
     rules: List[str] = list(config["rules"])
     tie_tol = float(config["tie_tolerance_min"])
     dec = int(config["display_decimals"])
@@ -311,7 +329,7 @@ def generate_all_tables_from_csv(
         for s in stages
     }
 
-    # Table 23a: Full per-scenario comparison + separated train/val/test subtotals (L1+L10)
+    # Table 23a: Full per-scenario comparison + separated train/val/test subtotals
     t23a_rows: List[Dict[str, Any]] = []
     for stage_num in stages:
         for split_key in ("train", "val", "test"):
@@ -355,8 +373,8 @@ def generate_all_tables_from_csv(
                 "deployable_rule": f"{_fmt(dep_mean, dec)} ({deployable_by_stage[stage_num]}, W/T/L={wtl_dep[0]}/{wtl_dep[1]}/{wtl_dep[2]})",
                 "imp_vs_deployable_pct": round(_ratio_imp(p_mean, dep_mean), 2) if _ratio_imp(p_mean, dep_mean) is not None else None,
                 "min_rule_posthoc": f"{_fmt(min_mean, dec)} (事后包络, W/T/L={wtl_min[0]}/{wtl_min[1]}/{wtl_min[2]})",
-                "imp_vs_min_rule_pct": round(_ratio_imp(p_mean, min_mean), 2) if _ratio_imp(p_mean, min_mean) is not None else None,
-                **{rule: round(_mean_safe([r[rule] for r in sub]), dec) for rule in rules},
+                "imp_vs_min_rule_pct": _round_opt(_ratio_imp(p_mean, min_mean), 2),
+                **{rule: _round_opt(_mean_safe([r[rule] for r in sub]), dec) for rule in rules},
             })
 
     _write_csv(out_dir / "table_23a.csv", t23a_rows)
@@ -375,7 +393,7 @@ def generate_all_tables_from_csv(
         ],
     )
     (out_dir / "table_23a.md").write_text(
-        "# 表 23a（L1/L3/L10 重构版）：按数据划分分列的逐算例对比总表\n\n"
+        "# 表 23a：按数据划分分列的逐算例对比总表\n\n"
         "> 注：训练集为样本内表现，验证集用于选模，**泛化结论仅依据测试集**；Min Rule 为事后包络（不可部署）。\n\n"
         + t23a_md + "\n",
         encoding="utf-8",
@@ -401,6 +419,7 @@ def generate_all_tables_from_csv(
                 })
             p_mean = _mean_safe([r["proposed_cmax"] for r in sub])
             a_mean = _mean_safe([r["ablation_cmax"] for r in sub])
+            paired_imp = _paired_ratio_imp([r["proposed_cmax"] for r in sub], [r["ablation_cmax"] for r in sub])
             wtl = win_tie_loss([r["proposed_cmax"] for r in sub], [r["ablation_cmax"] for r in sub], tie_tol)
             t23b_rows.append({
                 "stage": f"Stage {stage_num}",
@@ -409,7 +428,7 @@ def generate_all_tables_from_csv(
                 "AD-HG-DAPPO": round(p_mean, dec) if p_mean is not None else None,
                 "AD-HG-SAPPO": round(a_mean, dec) if a_mean is not None else None,
                 "diff_min": round(p_mean - a_mean, dec) if (p_mean is not None and a_mean is not None) else None,
-                "imp_pct": round(_ratio_imp(p_mean, a_mean), 2) if _ratio_imp(p_mean, a_mean) is not None else None,
+                "imp_pct": round(paired_imp, 2) if paired_imp is not None else None,
             })
 
     _write_csv(out_dir / "table_23b.csv", t23b_rows)
@@ -425,7 +444,7 @@ def generate_all_tables_from_csv(
         ],
     )
     (out_dir / "table_23b.md").write_text(
-        "# 表 23b（L3 重构版）：分层双 Actor 与同阶段单策略消融逐算例对比\n\n"
+        "# 表 23b：分层双 Actor 与同阶段单策略消融逐算例对比\n\n"
         "> 仅保留同阶段严格隔离训练的 `AD-HG-SAPPO` 单策略消融对比。\n\n"
         + t23b_md + "\n",
         encoding="utf-8",
@@ -450,6 +469,12 @@ def generate_all_tables_from_csv(
                 vals = [r[col] for r in sub]
                 row_dict[f"S{s}_{sp}_mean"] = round(_mean_safe(vals), dec) if _mean_safe(vals) is not None else None
                 row_dict[f"S{s}_{sp}_std"] = round(_std_safe(vals), dec) if _std_safe(vals) is not None else None
+                row_dict[f"S{s}_{sp}_complete_rate"] = (
+                    round(sum(v is not None for v in vals) / len(sub), 4) if sub else None
+                )
+        pooled_vals = [r[col] for r in pooled_test]
+        row_dict["test_complete_count"] = sum(v is not None for v in pooled_vals)
+        row_dict["test_total_count"] = len(pooled_test)
         if label == "AD-HG-DAPPO":
             row_dict["test_wtl_main_vs_opp"] = "-"
             row_dict["test_p_raw"] = None
@@ -510,15 +535,20 @@ def generate_all_tables_from_csv(
             sub = [r for r in main_rows if r["stage_num"] == s and r["split_group"] == sp]
             p_m = _mean_safe([r["proposed_cmax"] for r in sub])
             a_m = _mean_safe([r["ablation_cmax"] for r in sub])
+            paired_imp = _paired_ratio_imp([r["proposed_cmax"] for r in sub], [r["ablation_cmax"] for r in sub])
+            paired_pairs = [(float(r["proposed_cmax"]), float(r["ablation_cmax"])) for r in sub if r["proposed_cmax"] is not None and r["ablation_cmax"] is not None]
+            paired_saving = statistics.mean(a - p for p, a in paired_pairs) if paired_pairs else None
             wtl = win_tie_loss([r["proposed_cmax"] for r in sub], [r["ablation_cmax"] for r in sub], tie_tol)
             t36_rows.append({
                 "stage": f"Stage {s}",
                 "split": sp,
                 "n": len(sub),
+                "AD-HG-DAPPO_complete_n": sum(r["proposed_cmax"] is not None for r in sub),
+                "AD-HG-SAPPO_complete_n": sum(r["ablation_cmax"] is not None for r in sub),
                 "AD-HG-DAPPO_mean": round(p_m, dec) if p_m is not None else None,
                 "AD-HG-SAPPO_mean": round(a_m, dec) if a_m is not None else None,
-                "saving_min": round(a_m - p_m, dec) if (p_m is not None and a_m is not None) else None,
-                "imp_pct": round(_ratio_imp(p_m, a_m), 2) if _ratio_imp(p_m, a_m) is not None else None,
+                "saving_min": round(paired_saving, dec) if paired_saving is not None else None,
+                "imp_pct": round(paired_imp, 2) if paired_imp is not None else None,
                 "win_tie_loss": f"{wtl[0]}/{wtl[1]}/{wtl[2]}",
                 "dappo_ep_within_1pct": conv_d.get("episodes_to_within_1pct_final_mean") if sp == "val" else None,
                 "sappo_ep_within_1pct": conv_s.get("episodes_to_within_1pct_final_mean") if sp == "val" else None,
@@ -584,7 +614,7 @@ def generate_all_tables_from_csv(
         ],
     )
     (out_dir / "table_37.md").write_text(
-        "# 表 37（L1/L3/L10 重构版）：验证集（仅选模）与测试集（泛化）逐算例实测表\n\n"
+        "# 表 37：验证集（仅选模）与测试集（泛化）逐算例实测表\n\n"
         + t37_md + "\n",
         encoding="utf-8",
     )
@@ -599,7 +629,10 @@ def generate_all_tables_from_csv(
             p_m = _mean_safe([r["proposed_cmax"] for r in sub])
             dep_m = _mean_safe([r["deployable_rule_cmax"] for r in sub])
             min_m = _mean_safe([r["min_rule_cmax"] for r in sub])
-            sb_m = _mean_safe([r["S_BASE"] for r in sub])
+            imp_dep = _paired_ratio_imp([r["proposed_cmax"] for r in sub], [r["deployable_rule_cmax"] for r in sub])
+            imp_min = _paired_ratio_imp([r["proposed_cmax"] for r in sub], [r["min_rule_cmax"] for r in sub])
+            imp_sb = _paired_ratio_imp([r["proposed_cmax"] for r in sub], [r["S_BASE"] for r in sub])
+            sav_pairs = [(float(r["deployable_rule_cmax"]) - float(r["proposed_cmax"])) for r in sub if r["proposed_cmax"] is not None and r["deployable_rule_cmax"] is not None]
             t38_rows.append({
                 "group_type": "阶段×划分",
                 "level": f"Stage {s} / {sp} (n={len(sub)})",
@@ -607,10 +640,10 @@ def generate_all_tables_from_csv(
                 "proposed_mean": round(p_m, dec) if p_m is not None else None,
                 "deployable_rule_mean": round(dep_m, dec) if dep_m is not None else None,
                 "min_rule_mean_posthoc": round(min_m, dec) if min_m is not None else None,
-                "imp_vs_deployable_pct": round(_ratio_imp(p_m, dep_m), 2) if _ratio_imp(p_m, dep_m) is not None else None,
-                "imp_vs_min_rule_pct": round(_ratio_imp(p_m, min_m), 2) if _ratio_imp(p_m, min_m) is not None else None,
-                "imp_vs_s_base_pct": round(_ratio_imp(p_m, sb_m), 2) if _ratio_imp(p_m, sb_m) is not None else None,
-                "saving_vs_deployable_min": round(dep_m - p_m, dec) if (p_m is not None and dep_m is not None) else None,
+                "imp_vs_deployable_pct": round(imp_dep, 2) if imp_dep is not None else None,
+                "imp_vs_min_rule_pct": round(imp_min, 2) if imp_min is not None else None,
+                "imp_vs_s_base_pct": round(imp_sb, 2) if imp_sb is not None else None,
+                "saving_vs_deployable_min": round(statistics.mean(sav_pairs), dec) if sav_pairs else None,
             })
 
     # Arrival breakdown ONLY on test set (never mixing val with test)
@@ -722,9 +755,11 @@ def generate_all_tables_from_csv(
     pooled_val = [r for r in main_rows if r["split_group"] == "val"]
     s3_rows = [r for r in main_rows if r["stage_num"] == 3]
 
-    worst_test = min(
-        (r for r in pooled_test if r["imp_vs_min_rule_pct"] is not None),
-        key=lambda r: float(r["imp_vs_min_rule_pct"]),
+    worst_candidates = [r for r in pooled_test if r["imp_vs_min_rule_pct"] is not None]
+    worst_test = (
+        min(worst_candidates, key=lambda r: float(r["imp_vs_min_rule_pct"]))
+        if worst_candidates
+        else None
     )
     inline_numbers = {
         "schema": "l3_manuscript_inline_numbers_v1",
@@ -735,29 +770,29 @@ def generate_all_tables_from_csv(
         "tie_tolerance_min": tie_tol,
         "deployable_rule_by_stage": {f"S{k}": v for k, v in deployable_by_stage.items()},
         "per_stage_test_ratio_imp_vs_deployable_pct": {
-            f"S{s}": round(
-                _ratio_imp(
-                    _mean_safe([r["proposed_cmax"] for r in pooled_test if r["stage_num"] == s]),
-                    _mean_safe([r["deployable_rule_cmax"] for r in pooled_test if r["stage_num"] == s]),
+            f"S{s}": _round_opt(
+                _paired_ratio_imp(
+                    [r["proposed_cmax"] for r in pooled_test if r["stage_num"] == s],
+                    [r["deployable_rule_cmax"] for r in pooled_test if r["stage_num"] == s],
                 ),
                 2,
             )
             for s in stages
         },
         "per_stage_test_ratio_imp_vs_min_rule_pct": {
-            f"S{s}": round(
-                _ratio_imp(
-                    _mean_safe([r["proposed_cmax"] for r in pooled_test if r["stage_num"] == s]),
-                    _mean_safe([r["min_rule_cmax"] for r in pooled_test if r["stage_num"] == s]),
+            f"S{s}": _round_opt(
+                _paired_ratio_imp(
+                    [r["proposed_cmax"] for r in pooled_test if r["stage_num"] == s],
+                    [r["min_rule_cmax"] for r in pooled_test if r["stage_num"] == s],
                 ),
                 2,
             )
             for s in stages
         },
-        "pooled_test_per_case_mean_imp_vs_deployable_pct": round(_mean_safe([r["imp_vs_deployable_pct"] for r in pooled_test]), 2),
-        "pooled_test_per_case_mean_imp_vs_min_rule_pct": round(_mean_safe([r["imp_vs_min_rule_pct"] for r in pooled_test]), 2),
-        "pooled_train_per_case_mean_imp_vs_min_rule_pct": round(_mean_safe([r["imp_vs_min_rule_pct"] for r in pooled_train]), 2),
-        "pooled_val_per_case_mean_imp_vs_min_rule_pct": round(_mean_safe([r["imp_vs_min_rule_pct"] for r in pooled_val]), 2),
+        "pooled_test_per_case_mean_imp_vs_deployable_pct": _round_opt(_mean_safe([r["imp_vs_deployable_pct"] for r in pooled_test]), 2),
+        "pooled_test_per_case_mean_imp_vs_min_rule_pct": _round_opt(_mean_safe([r["imp_vs_min_rule_pct"] for r in pooled_test]), 2),
+        "pooled_train_per_case_mean_imp_vs_min_rule_pct": _round_opt(_mean_safe([r["imp_vs_min_rule_pct"] for r in pooled_train]), 2),
+        "pooled_val_per_case_mean_imp_vs_min_rule_pct": _round_opt(_mean_safe([r["imp_vs_min_rule_pct"] for r in pooled_val]), 2),
         "win_tie_loss": {
             "all_main_vs_s_base": list(win_tie_loss([r["proposed_cmax"] for r in main_rows], [r["S_BASE"] for r in main_rows], tie_tol)),
             "all_main_vs_min_rule": list(win_tie_loss([r["proposed_cmax"] for r in main_rows], [r["min_rule_cmax"] for r in main_rows], tie_tol)),
@@ -777,13 +812,17 @@ def generate_all_tables_from_csv(
             "vs_sappo": wilcoxon_p([r["proposed_cmax"] for r in pooled_test], [r["ablation_cmax"] for r in pooled_test]),
             "vs_s_base": wilcoxon_p([r["proposed_cmax"] for r in pooled_test], [r["S_BASE"] for r in pooled_test]),
         },
-        "worst_test_scenario": {
-            "scenario_id": worst_test["scenario_id"],
-            "proposed_cmax": round(worst_test["proposed_cmax"], dec),
-            "min_rule_name": worst_test["min_rule_name"],
-            "min_rule_cmax": round(worst_test["min_rule_cmax"], dec),
-            "imp_vs_min_rule_pct": round(worst_test["imp_vs_min_rule_pct"], 2),
-        },
+        "worst_test_scenario": (
+            {
+                "scenario_id": worst_test["scenario_id"],
+                "proposed_cmax": _round_opt(worst_test["proposed_cmax"], dec),
+                "min_rule_name": worst_test["min_rule_name"],
+                "min_rule_cmax": _round_opt(worst_test["min_rule_cmax"], dec),
+                "imp_vs_min_rule_pct": _round_opt(worst_test["imp_vs_min_rule_pct"], 2),
+            }
+            if worst_test is not None
+            else None
+        ),
     }
     (out_dir / "manuscript_inline_numbers.json").write_text(
         json.dumps(inline_numbers, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -824,7 +863,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
-    config, _ = load_l3_config(args.config)
+    config, _ = load_table_config(args.config)
     seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
     all_summaries: Dict[str, Any] = {}
     for seed in seeds:

@@ -1,1 +1,1 @@
-"""C2 single-Actor architecture ablation."""
+"""Single-Actor architecture ablation."""

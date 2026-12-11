@@ -32,19 +32,15 @@ RUN_STEPS: Dict[str, bool] = {
     # 训练阶段
     "train_main": True,                 # 主算法 AD-HG-DAPPO（Stage 1~3）
     "train_single_actor": True,         # 单 Actor 架构消融 AD-HG-SAPPO
-    "train_expand_ablation": False,     # 全模板预展开消融 DAPPO-Expand
     # 基线对比
     "run_rules": True,                  # 六种调度规则（train/val/test 全划分）
-    "calibrate_and_run_ig": False,      # 事件级 IG（先校准主算法耗时，再跑 10x/5s）
+    "calibrate_and_run_ig": False,      # 事件级 IG（先校准主算法耗时，再跑 1x/10x）
     # 消融评测与绘图
     "eval_single_actor": True,          # 主算法 vs 单 Actor 消融评测
-    "eval_scope_ablation": True,        # 受影响域 K_scope 消融评测与散点图
-    "eval_expand_ablation": False,      # 全模板预展开消融评测与对比图
     # 出表、统计检验与诊断
     "build_tables": True,               # 全量 CSV 与论文三线表生成
     "run_stats": False,                 # 配对非参数检验（需主算法 + 规则 + IG 完整结果）
     "report_runtime": False,            # 决策/训练耗时汇总报告
-    "plot_diagnostics": True,           # 训练损失与验证收敛曲线绘制
 }
 
 RESULT_ROOT = PROJECT_ROOT / "result"
@@ -118,20 +114,6 @@ def _step_train_single_actor(
             )
 
 
-def _step_train_expand(
-    py: str, seeds: Sequence[int], stages: Sequence[int], device: str, start_mode: str, dry_run: bool
-) -> None:
-    flags = _mode_flags(start_mode)
-    script = str(PROJECT_ROOT / "experiments" / "ablations" / "expand_ablation" / "train_dappo_expand.py")
-    for seed in seeds:
-        for stage in stages:
-            _run_cmd(
-                [py, script, "--stage", str(stage), "--seed", str(seed), "--device", device, *flags],
-                dry_run=dry_run,
-                label=f"train_expand_ablation/stage{stage}/seed_{seed}",
-            )
-
-
 def _step_run_rules(py: str, stages: Sequence[int], dry_run: bool) -> None:
     script = str(PROJECT_ROOT / "experiments" / "runtime" / "decision_training_runtime.py")
     for split in ("train", "val", "test"):
@@ -186,65 +168,24 @@ def _step_eval_single_actor(
             )
 
 
-def _step_eval_scope(py: str, stages: Sequence[int], dry_run: bool) -> None:
-    eval_script = str(PROJECT_ROOT / "experiments" / "ablations" / "scope_ablation" / "evaluate_scope.py")
-    plot_script = str(PROJECT_ROOT / "experiments" / "ablations" / "scope_ablation" / "plot_scope.py")
-    scope_root = RESULT_ROOT / "消融实验" / "受影响范围"
-    if list(stages) == [1, 2, 3]:
-        _run_cmd([py, eval_script, "--scope", "all", "--method", "both"], dry_run=dry_run, label="eval_scope_ablation")
-        if dry_run:
-            _run_cmd(
-                [py, plot_script, "--scope-eval", "<latest_scope_eval.csv>", "--output", "<latest_scope_dir/scope_scatter.png>"],
-                dry_run=True,
-                label="plot_scope_ablation",
-            )
-            return
-        latest_csv = _latest_match(scope_root, "scope_*/scope_eval.csv")
-        if latest_csv is not None:
-            out_img = latest_csv.parent / "scope_scatter.png"
-            if not out_img.exists():
-                _run_cmd([py, plot_script, "--scope-eval", str(latest_csv), "--output", str(out_img)], dry_run=False, label="plot_scope_ablation")
-    else:
-        for stage in stages:
-            _run_cmd(
-                [py, eval_script, "--stage", str(stage), "--scope", "all", "--method", "both"],
-                dry_run=dry_run,
-                label=f"eval_scope_ablation/stage{stage}",
-            )
-
-
-def _step_eval_expand(
-    py: str, seeds: Sequence[int], stages: Sequence[int], device: str, dry_run: bool
-) -> None:
-    eval_script = str(PROJECT_ROOT / "experiments" / "ablations" / "expand_ablation" / "evaluate_expand.py")
-    plot_script = str(PROJECT_ROOT / "experiments" / "ablations" / "expand_ablation" / "plot_expand.py")
-    seeds_str = ",".join(str(s) for s in seeds)
-    stage_arg = "all" if list(stages) == [1, 2, 3] else str(stages[0])
-    _run_cmd(
-        [py, eval_script, "--stage", stage_arg, "--split", "test", "--seeds", seeds_str, "--device", device],
-        dry_run=dry_run,
-        label="eval_expand_ablation",
-    )
-    if dry_run:
-        _run_cmd(
-            [py, plot_script, "--expand-eval", "<latest_expand_eval.csv>", "--output", "<latest_expand_dir/expand_comparison.png>"],
-            dry_run=True,
-            label="plot_expand_ablation",
-        )
-        return
-    latest_csv = _latest_match(RESULT_ROOT / "消融实验" / "全模板预展开" / "评测", "expand_*/expand_eval.csv")
-    if latest_csv is not None:
-        out_img = latest_csv.parent / "expand_comparison.png"
-        if not out_img.exists():
-            _run_cmd([py, plot_script, "--expand-eval", str(latest_csv), "--output", str(out_img)], dry_run=False, label="plot_expand_ablation")
-
-
 def _step_build_tables(py: str, seeds: Sequence[int], dry_run: bool) -> None:
     csv_script = str(PROJECT_ROOT / "experiments" / "table_generation" / "build_authoritative_csv.py")
     tab_script = str(PROJECT_ROOT / "experiments" / "table_generation" / "generate_paper_tables.py")
     seeds_str = ",".join(str(s) for s in seeds)
     _run_cmd([py, csv_script, "--seeds", seeds_str, "--include-l4", "--skip-missing-seeds"], dry_run=dry_run, label="build_authoritative_csv")
     _run_cmd([py, tab_script, "--seeds", seeds_str, "--skip-missing-seeds"], dry_run=dry_run, label="generate_paper_tables")
+
+
+def _latest_by_group(base_dir: Path, pattern: str, key_fn) -> List[Path]:
+    """Select the newest file per group key under ``base_dir``."""
+    if not base_dir.is_dir():
+        return []
+    grouped: Dict[object, Path] = {}
+    for p in sorted(base_dir.glob(pattern), key=lambda item: item.stat().st_mtime, reverse=True):
+        key = key_fn(p)
+        if key is not None and key not in grouped:
+            grouped[key] = p
+    return sorted(grouped.values(), key=str)
 
 
 def _step_run_stats(py: str, seeds: Sequence[int], dry_run: bool) -> None:
@@ -257,17 +198,36 @@ def _step_run_stats(py: str, seeds: Sequence[int], dry_run: bool) -> None:
             label="run_stats",
         )
         return
+    import csv
+    import json
+
     inputs: List[str] = []
     for seed in seeds:
         eval_csv = RESULT_ROOT / "数据核查与自动出表" / f"seed_{seed}" / "test_eval.csv"
         if eval_csv.is_file():
             inputs.extend(["--input", str(eval_csv)])
-    for ig_csv in sorted((RESULT_ROOT / "对比算法" / "ig").glob("ig_*/ig_runs.csv")):
+
+    def _ig_key(csv_path: Path):
+        manifest_path = csv_path.parent / "run_manifest.json"
+        if not manifest_path.is_file():
+            return None
+        meta = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        args = meta.get("arguments", {})
+        if args.get("smoke_iterations") is not None:
+            return None
+        return (args.get("split"), args.get("stage"), args.get("budget"))
+
+    for ig_csv in _latest_by_group(RESULT_ROOT / "对比算法" / "ig", "**/ig_runs.csv", _ig_key):
         inputs.extend(["--input", str(ig_csv)])
-    for rule_csv in (
-        sorted((RESULT_ROOT / "耗时与效率" / "规则耗时").glob("**/rule_scenario_results.csv"))
-        + sorted((RESULT_ROOT / "耗时实验" / "决策与训练耗时").glob("rules_*/rule_scenario_results.csv"))
-    ):
+
+    def _rule_key(csv_path: Path):
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        if not rows:
+            return None
+        return tuple(sorted({(r.get("split"), r.get("stage")) for r in rows}))
+
+    for rule_csv in _latest_by_group(RESULT_ROOT / "耗时与效率", "**/rule_scenario_results.csv", _rule_key):
         inputs.extend(["--input", str(rule_csv)])
     if not inputs:
         raise FileNotFoundError("run_stats 未找到任何可统计的 test_eval.csv / ig_runs.csv / rule_scenario_results.csv。")
@@ -279,38 +239,50 @@ def _step_report_runtime(py: str, dry_run: bool) -> None:
     if dry_run:
         _run_cmd([py, script, "report", "--event-file", "<event_times.csv...>"], dry_run=True, label="report_runtime")
         return
+    import csv
+    import json
+
     event_args: List[str] = []
-    for p in sorted((RESULT_ROOT / "对比算法" / "ig").glob("main_timing_*/main_event_times.csv")):
+
+    def _main_timing_key(csv_path: Path):
+        meta_path = csv_path.with_suffix(".meta.json")
+        if not meta_path.is_file():
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        args = meta.get("arguments", {})
+        return (args.get("split"), args.get("stage"))
+
+    for p in _latest_by_group(RESULT_ROOT / "对比算法" / "ig", "main_timing_*/main_event_times.csv", _main_timing_key):
         event_args.extend(["--event-file", str(p)])
-    for p in sorted((RESULT_ROOT / "对比算法" / "ig").glob("ig_*/ig_events.csv")):
+
+    def _ig_ev_key(csv_path: Path):
+        manifest_path = csv_path.parent / "run_manifest.json"
+        if not manifest_path.is_file():
+            return None
+        meta = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        args = meta.get("arguments", {})
+        if args.get("smoke_iterations") is not None:
+            return None
+        return (args.get("split"), args.get("stage"), args.get("budget"))
+
+    for p in _latest_by_group(RESULT_ROOT / "对比算法" / "ig", "**/ig_events.csv", _ig_ev_key):
         event_args.extend(["--event-file", str(p)])
-    for p in (
-        sorted((RESULT_ROOT / "耗时与效率" / "规则耗时").glob("**/rule_event_times.csv"))
-        + sorted((RESULT_ROOT / "耗时实验" / "决策与训练耗时").glob("rules_*/rule_event_times.csv"))
-    ):
-        event_args.extend(["--event-file", str(p)])
-    for p in sorted((RESULT_ROOT / "消融实验" / "受影响范围").glob("scope_*/scope_events.csv")):
+
+    def _rule_ev_key(csv_path: Path):
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        if not rows:
+            return None
+        splits_present = {r.get("split") for r in rows}
+        if "test" not in splits_present:
+            return None
+        return tuple(sorted({(r.get("split"), r.get("stage")) for r in rows}))
+
+    for p in _latest_by_group(RESULT_ROOT / "耗时与效率", "**/rule_event_times.csv", _rule_ev_key):
         event_args.extend(["--event-file", str(p)])
     if not event_args:
         raise FileNotFoundError("report_runtime 未找到任何耗时事件记录 CSV。")
     _run_cmd([py, script, "report", *event_args], dry_run=False, label="report_runtime")
-
-
-def _step_plot_diagnostics(
-    py: str, seeds: Sequence[int], stages: Sequence[int], dry_run: bool
-) -> None:
-    script = str(PROJECT_ROOT / "scripts" / "plot_hppo_diagnostics.py")
-    for label_dir, base in (("主算法", RESULT_ROOT / "主算法"), ("单Actor消融", RESULT_ROOT / "消融实验")):
-        for seed in seeds:
-            for stage in stages:
-                log_json = base / f"stage{stage}" / f"seed_{seed}" / f"stage{stage}_train_log.json"
-                if dry_run or log_json.is_file():
-                    out_dir = RESULT_ROOT / "科研图表" / label_dir / f"stage{stage}" / f"seed_{seed}"
-                    _run_cmd(
-                        [py, script, "--log-json", str(log_json), "--out-dir", str(out_dir)],
-                        dry_run=dry_run,
-                        label=f"plot_diagnostics/{label_dir}/stage{stage}/seed_{seed}",
-                    )
 
 
 def run_pipeline(
@@ -333,26 +305,18 @@ def run_pipeline(
         _step_train_main(py, valid_seeds, valid_stages, device, start_mode, dry_run)
     if steps.get("train_single_actor"):
         _step_train_single_actor(py, valid_seeds, valid_stages, device, start_mode, dry_run)
-    if steps.get("train_expand_ablation"):
-        _step_train_expand(py, valid_seeds, valid_stages, device, start_mode, dry_run)
     if steps.get("run_rules"):
         _step_run_rules(py, valid_stages, dry_run)
     if steps.get("calibrate_and_run_ig"):
         _step_calibrate_and_run_ig(py, valid_seeds, valid_stages, dry_run)
     if steps.get("eval_single_actor"):
         _step_eval_single_actor(py, valid_seeds, valid_stages, device, dry_run)
-    if steps.get("eval_scope_ablation"):
-        _step_eval_scope(py, valid_stages, dry_run)
-    if steps.get("eval_expand_ablation"):
-        _step_eval_expand(py, valid_seeds, valid_stages, device, dry_run)
     if steps.get("build_tables"):
         _step_build_tables(py, valid_seeds, dry_run)
     if steps.get("run_stats"):
         _step_run_stats(py, valid_seeds, dry_run)
     if steps.get("report_runtime"):
         _step_report_runtime(py, dry_run)
-    if steps.get("plot_diagnostics"):
-        _step_plot_diagnostics(py, valid_seeds, valid_stages, dry_run)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

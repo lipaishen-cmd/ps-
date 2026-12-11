@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
-import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -83,7 +81,7 @@ class ManagerRolloutBuffer:
             # 半MDP跳步广义优势衰减因子: (gamma * lambda)^{tau_k} (式 33)
             # 在 gamma=1.0 环境中，跨步时序衰减严格由 lambda^{tau_k} 驱动：
             # 主方法中 tau_k 为宏观动作对应的真实微观子批步数，持续时间更长的
-            # 宏观决策采用更强的时序衰减；统一单策略 C2 使用其独立的单步轨迹缓冲区。
+            # 宏观决策采用更强的时序衰减；统一单 Actor 策略使用其独立的单步轨迹缓冲区。
             gae_decay = (self.gamma * self.gae_lambda) ** self.taus[t]
             last_gae = delta + (0.0 if is_done else gae_decay * last_gae)
             self.advantages[t] = last_gae
@@ -104,9 +102,11 @@ class ManagerRolloutBuffer:
         self.returns = []
         self.advantages = []
 
-    def mark_last_done(self) -> None:
+    def mark_last_done(self, terminal_penalty: float = 0.0) -> None:
         """在受控事件失败时终止当前 episode，同时保留此前已提交的合法轨迹。"""
         if self.dones:
+            if terminal_penalty != 0.0 and self.rewards:
+                self.rewards[-1] = float(self.rewards[-1]) + float(terminal_penalty)
             self.dones[-1] = True
             self.returns = []
             self.advantages = []
@@ -253,10 +253,12 @@ class WorkerRolloutBuffer:
         self.returns = []
         self.advantages = []
 
-    def mark_last_done(self) -> None:
+    def mark_last_done(self, terminal_penalty: float = 0.0) -> None:
         """在受控事件失败时终止当前 episode，同时保留此前已提交的合法轨迹。"""
         self.temporary_worker_trajectory.clear()
         if self.dones:
+            if terminal_penalty != 0.0 and self.rewards:
+                self.rewards[-1] = float(self.rewards[-1]) + float(terminal_penalty)
             self.dones[-1] = True
             self.returns = []
             self.advantages = []

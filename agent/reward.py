@@ -43,6 +43,6 @@ def compute_micro_step_reward(
         raise ValueError("Micro reward inputs must be finite.")
     if float(scale) <= 0.0 or float(min_norm) <= 0.0:
         raise ValueError("Micro reward scale and min_norm must be positive.")
-    delta_cm = float(predicted_machine_cmax) - float(pool_mean_cmax)
+    delta_cm = max(0.0, float(predicted_machine_cmax) - float(pool_mean_cmax))
     denom = max(float(min_norm), float(current_actor_makespan))
     return -float(scale) * delta_cm / denom

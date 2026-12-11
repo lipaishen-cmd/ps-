@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import os
-import sys
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 class WorkerPolicy(nn.Module):
@@ -54,7 +51,13 @@ class WorkerPolicy(nn.Module):
         n_slots = h_slots.size(0)
         if n_slots == 0:
             raise ValueError("No slots provided to WorkerPolicy!")
+        if len(slot_keys) != n_slots:
+            raise ValueError(
+                f"WorkerPolicy slot_keys length {len(slot_keys)} != h_slots row count {n_slots}."
+            )
 
+        if h_batch.ndim == 1:
+            h_batch = h_batch.unsqueeze(0)
         if h_batch.is_inference():
             h_batch = h_batch.clone()
         if h_slots.is_inference():
@@ -68,8 +71,15 @@ class WorkerPolicy(nn.Module):
         valid_set = set(valid_slots)
         mask_list = [(key in valid_set) for key in slot_keys]
         mask_tensor = torch.tensor(mask_list, dtype=torch.bool, device=device)
+        if not bool(mask_tensor.any().item()):
+            raise ValueError("WorkerPolicy received an all-zero slot mask (no feasible insertion slots).")
 
-        masked_logits = torch.where(mask_tensor, raw_logits, torch.tensor(-1e9, device=device))
+        neg_inf = -1e4 if raw_logits.dtype == torch.float16 else -1e9
+        masked_logits = torch.where(
+            mask_tensor,
+            raw_logits,
+            torch.tensor(neg_inf, dtype=raw_logits.dtype, device=device),
+        )
 
         dist = torch.distributions.Categorical(logits=masked_logits)
         return dist, masked_logits

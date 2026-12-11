@@ -306,7 +306,7 @@ def aggregate_reports(
         can_infer = is_learned and paired_seed_count >= 2
 
         # Wilcoxon test
-        if can_infer and len(set(paired_seed_diffs)) > 1:
+        if can_infer and any(abs(d) > 1e-12 for d in paired_seed_diffs):
             try:
                 stat_res = stats.wilcoxon(
                     paired_seed_diffs,

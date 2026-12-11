@@ -97,67 +97,6 @@ def normalize_solution(solution: Solution) -> None:
     solution.active_batches = active
 
 
-def repair_adjacent_batches(
-    solution: Solution,
-    orders_dict: Dict[str, Order],
-    machines_dict: Optional[Dict[str, Machine]] = None,
-) -> bool:
-    """
-    支配规约合并修复（规范 8.4 节）：
-    遍历各机队列，若发现相邻两个批次属于同一订单，且两者装载叠板单元数之和
-    不大于该机器主轴数，则在不增加换型的前提下直接合并为单一批次，消除排列冗余。
-
-    返回
-    ----
-    bool — 是否执行了至少一次批次合并
-    """
-    if machines_dict is None:
-        machines_dict = ALL_MACHINES
-
-    any_merged = False
-
-    for mid, queue in solution.machine_queues.items():
-        if len(queue.batches) < 2:
-            continue
-
-        spindles = machines_dict[mid].spindles
-        new_batches: List[Batch] = []
-        k = 0
-        while k < len(queue.batches):
-            curr_b = queue.batches[k]
-            if k + 1 < len(queue.batches):
-                next_b = queue.batches[k + 1]
-                # 检查合并条件：同订单且合并后不超过机床主轴容量
-                if (
-                    curr_b.order_id == next_b.order_id
-                    and curr_b.stack_count + next_b.stack_count <= spindles
-                ):
-                    # 确定性支配合并：保留前一批次的 u_id，累加叠板数
-                    merged_batch = Batch(
-                        order_id=curr_b.order_id,
-                        u_id=curr_b.u_id,
-                        stack_count=curr_b.stack_count + next_b.stack_count,
-                        machine_id=mid,
-                    )
-                    new_batches.append(merged_batch)
-                    any_merged = True
-                    k += 2  # 跳过被合并的批次
-                    continue
-
-            new_batches.append(curr_b)
-            k += 1
-
-        queue.batches = new_batches
-
-    if any_merged:
-        # 更新索引并清空失效的前缀缓存
-        normalize_solution(solution)
-        for q in solution.machine_queues.values():
-            q.prefix_cache = []
-
-    return any_merged
-
-
 def validate_solution(
     solution: Solution,
     orders_dict: Dict[str, Order],
@@ -217,26 +156,29 @@ def validate_solution(
                 )
                 continue
 
-            # 累加需求
-            order_stack_sum[b.order_id] += b.stack_count
-
-            # A2: 机器资格合法性断言（TC-04）
+            # A2: 机器资格合法性断言（TC-04）与 machine_id 一致性
+            if b.machine_id != mid:
+                errors.append(
+                    f"队列归属冲突: 批次 u_id={b.u_id} 在机器 {mid} 队列中，但 batch.machine_id={b.machine_id!r}。"
+                )
             if mid not in order.eligible_machines:
                 errors.append(
                     f"TC-04 FAIL: 批次 u_id={b.u_id} (订单={b.order_id}) 被指派到不合格机器 {mid}！"
                     f"合格机器为 {order.eligible_machines}"
                 )
 
-            # A3: 主轴容量与整数性合法性断言（TC-05）
-            if not isinstance(b.stack_count, int) or b.stack_count <= 0:
+            # A3: 主轴容量与整数性合法性断言（TC-05），须在需求累加前检查类型
+            if isinstance(b.stack_count, bool) or not isinstance(b.stack_count, int) or b.stack_count <= 0:
                 errors.append(
                     f"批次 u_id={b.u_id} 的叠板单元数 stack_count={b.stack_count} 必须为正整数 (类型={type(b.stack_count).__name__})"
                 )
-            elif b.stack_count > machine.spindles:
-                errors.append(
-                    f"TC-05 FAIL: 批次 u_id={b.u_id} (订单={b.order_id}) 叠板数 {b.stack_count} "
-                    f"超过机器 {mid} 的物理主轴数 {machine.spindles}！"
-                )
+            else:
+                order_stack_sum[b.order_id] += b.stack_count
+                if b.stack_count > machine.spindles:
+                    errors.append(
+                        f"TC-05 FAIL: 批次 u_id={b.u_id} (订单={b.order_id}) 叠板数 {b.stack_count} "
+                        f"超过机器 {mid} 的物理主轴数 {machine.spindles}！"
+                    )
 
             # A5-2: 时序递增性与工时模型递推验证
             if b.finish_time <= 0.0:
@@ -245,10 +187,13 @@ def validate_solution(
                         f"时序缺失违规: 机器 {mid} 活跃批次 u_id={b.u_id} 未解码 (finish_time={b.finish_time})，"
                         "已解码候选解中所有活跃批次必须具有有效开工完工时间。"
                     )
-                prev_finish = 0.0
                 continue
 
             if b.finish_time > 0.0:
+                if b.start_time < 0.0:
+                    errors.append(
+                        f"时序异常: 批次 u_id={b.u_id} 开工时间 start_time={b.start_time:.2f} 不能为负。"
+                    )
                 if b.start_time < prev_finish - 1e-6:
                     errors.append(
                         f"时序冲突: 机器 {mid} 批次 u_id={b.u_id} 开工时间 {b.start_time:.2f} "
@@ -279,9 +224,25 @@ def validate_solution(
                         curr_order_id=b.order_id,
                         is_first_batch=(b_idx == 0),
                     )
-                    # 闭合式 (16) 递推验证：B_b^e = max{t_e, r_{o(b)}, C_c^e} + s_{cbm}
-                    # 仅针对非冻结批次；冻结批次由专门的冻结签名校验锁死历史物理时刻
-                    is_frozen = (frozen_set is not None and b.u_id in frozen_set)
+                    # 闭合式 (16) 递推验证：仅针对非冻结批次；与 decoder.py 一致，auto-freeze 须满足 prev_finish <= t_e
+                    is_frozen = (
+                        (frozen_set is not None and b.u_id in frozen_set)
+                        or (
+                            frozen_set is None
+                            and event_time > 0.0
+                            and b.finish_time > 0.0
+                            and b.start_time >= prev_finish - 1e-6
+                            and (
+                                b.finish_time <= float(event_time) + 1e-9
+                                or b.start_time <= float(event_time) + 1e-9
+                                or (
+                                    prev_finish <= float(event_time) + 1e-9
+                                    and b.finish_time > b.start_time + 1e-9
+                                    and (b.start_time - s_expected) <= float(event_time) + 1e-9
+                                )
+                            )
+                        )
+                    )
                     if not is_frozen:
                         rel = 0.0
                         if release_times is not None and b.order_id in release_times:
@@ -313,62 +274,3 @@ def validate_solution(
         raise ValueError(msg)
 
     return is_valid, errors
-
-
-class AtomicTransaction:
-    """
-    调度解原子事务上下文管理器（规范 9.14 节，TC-08 核心）。
-
-    使用范例：
-    ---------
-    with AtomicTransaction(solution) as tx:
-        # 在原解上执行多步试探操作（如 6 -> 2+2+2 动态拆分）
-        ...
-        if error_occurred:
-            tx.rollback()  # 主动撤销回滚
-        else:
-            tx.commit()    # 提交改动
-    # 若在 with 块内发生任何未捕获异常，将自动执行完整回滚！
-    """
-
-    def __init__(self, solution: Solution):
-        self.target_solution = solution
-        self._snapshot = clone_solution(solution)
-        self.is_committed = False
-        self.is_rolled_back = False
-
-    def __enter__(self) -> "AtomicTransaction":
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        # 若发生未捕获异常且尚未提交，自动执行回滚
-        if exc_type is not None and not self.is_committed:
-            self.rollback()
-            return False  # 允许异常继续向上冒泡
-        elif not self.is_committed and not self.is_rolled_back:
-            # 退出时既未 commit 也未 rollback，默认回滚
-            self.rollback()
-        return False
-
-    def commit(self) -> None:
-        """提交事务，改动正式生效"""
-        if self.is_rolled_back:
-            raise RuntimeError("无法提交已回滚的事务！")
-        self.is_committed = True
-
-    def rollback(self) -> None:
-        """回滚事务，瞬间完全恢复进入事务前的完整快照（规范 TC-08）"""
-        if self.is_committed:
-            raise RuntimeError("无法回滚已提交的事务！")
-        if self.is_rolled_back:
-            return  # 避免重复回滚
-
-        # 将快照数据完全写回原对象
-        self.target_solution.pool_type = self._snapshot.pool_type
-        self.target_solution.machine_queues = copy.deepcopy(self._snapshot.machine_queues)
-        self.target_solution.active_batches = copy.deepcopy(self._snapshot.active_batches)
-        self.target_solution.makespan = self._snapshot.makespan
-        self.target_solution.total_setup_time = self._snapshot.total_setup_time
-        self.target_solution.spindle_utilization = self._snapshot.spindle_utilization
-
-        self.is_rolled_back = True

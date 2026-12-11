@@ -69,12 +69,7 @@ def run_stage(stage: int, extra_args: list[str] | None = None) -> None:
     else:
         print("[警告] 未检测到可用 GPU，当前将降级在 CPU 上运行。")
 
-    orig_argv = sys.argv
-    try:
-        sys.argv = [sys.argv[0]] + cmd_args
-        trainer_main()
-    finally:
-        sys.argv = orig_argv
+    trainer_main(cmd_args)
 
 
 def main() -> None:

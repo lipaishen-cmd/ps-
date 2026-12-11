@@ -28,12 +28,12 @@ for _path in (
         sys.path.insert(0, str(_path))
 
 from baseline_config import BaselineConfig
-from data_models import DynamicInsertEvent, POOL_D, Solution
-from decoder import full_decode
+from data_models import DynamicInsertEvent, MachineQueue, POOL_D, Solution
+from decoder import decode_machine, full_decode
 from dynamic_event_manager import DynamicEventManager, DynamicRescheduleContext
 from dynamic_validator import load_dynamic_orders_and_events
 from partition_template_generator import generate_partition_templates
-from scope_selector import select_affected_domain
+from scope_selector import DEFAULT_SCOPE_MODE
 from solution_lifecycle import normalize_solution
 from time_model import processing_time
 
@@ -97,6 +97,7 @@ def _build_manager(scenario_path: str, config: BaselineConfig) -> DynamicEventMa
         k_seed=config.k_seed,
         delta_k=config.delta_k,
         formal_mode=config.formal_mode,
+        scope_mode=config.scope_mode,
     )
 
 
@@ -107,37 +108,6 @@ def _unfrozen_old_count(context: DynamicRescheduleContext) -> int:
         for batch in queue.batches
         if batch.order_id not in context.new_order_ids and batch.u_id not in context.frozen_uids
     )
-
-
-def _expand_scope(
-    manager: DynamicEventManager,
-    context: DynamicRescheduleContext,
-    initial_k: int,
-) -> Optional[DynamicRescheduleContext]:
-    unfrozen = _unfrozen_old_count(context)
-    if unfrozen <= 0:
-        return None
-    next_k = min(unfrozen, context.k_scope + context.delta_k)
-    if next_k <= context.k_scope:
-        return None
-    scope = select_affected_domain(
-        solution=context.base_solution,
-        event=context.event,
-        orders_dict=context.orders,
-        machines_dict=manager.machines_dict,
-        k_scope=next_k,
-        k_seed=context.k_seed,
-    )
-    expanded = replace(
-        context,
-        k_scope=next_k,
-        affected_uids=scope.affected_uids,
-        stable_uids=scope.stable_uids,
-        stable_signature=scope.stable_signature,
-        scope_ratio=scope.scope_ratio,
-    )
-    manager.active_context = expanded
-    return expanded
 
 
 def _delivery_metrics(solution: Solution, orders: Dict[str, Any]) -> Tuple[float, float, int]:
@@ -222,35 +192,66 @@ def _rule_slot(
     if not legal_slots:
         raise ValueError(f"规则 {rule_name} 没有可用插槽。")
     base_cmax = float(reallocation.snapshot.makespan)
+    snap = reallocation.snapshot
+    mach_ends: Dict[str, float] = {}
+    for mid, q in snap.machine_queues.items():
+        if q.prefix_cache and len(q.prefix_cache) == len(q.batches):
+            mach_ends[mid] = float(max(q.prefix_cache))
+        elif q.batches:
+            mach_ends[mid] = float(
+                decode_machine(
+                    q,
+                    context.orders,
+                    manager.machines_dict[mid],
+                    event_time=context.event_time,
+                    frozen_uids=context.frozen_uids,
+                )
+            )
+        else:
+            mach_ends[mid] = 0.0
+
     rows: List[Tuple[Tuple[Any, ...], Tuple[str, int]]] = []
     for machine_id, slot_pos in legal_slots:
-        trial = reallocation.snapshot.copy()
-        trial_batch = copy.deepcopy(batch)
+        orig_q = snap.machine_queues[machine_id]
+        mach = manager.machines_dict[machine_id]
+        other_max = max(
+            (end for mid, end in mach_ends.items() if mid != machine_id),
+            default=0.0,
+        )
+        trial_q = MachineQueue(
+            machine_id=orig_q.machine_id,
+            pool_type=orig_q.pool_type,
+            spindles=orig_q.spindles,
+            batches=[copy.copy(b) for b in orig_q.batches],
+        )
+        trial_batch = copy.copy(batch)
         trial_batch.machine_id = machine_id
-        trial.machine_queues[machine_id].insert_at(int(slot_pos), trial_batch)
+        trial_q.insert_at(int(slot_pos), trial_batch)
         try:
-            normalize_solution(trial)
-            full_decode(
-                trial,
-                context.orders,
-                manager.machines_dict,
-                event_time=context.event_time,
-                frozen_uids=context.frozen_uids,
+            mach_end = float(
+                decode_machine(
+                    trial_q,
+                    context.orders,
+                    mach,
+                    event_time=context.event_time,
+                    frozen_uids=context.frozen_uids,
+                )
             )
         except Exception:
             continue
-        placed = trial.active_batches.get(int(batch.u_id))
-        if placed is None:
-            continue
+        trial_makespan = max(mach_end, other_max)
+        placed = trial_q.batches[int(slot_pos)]
         common_tail = (
-            float(trial.makespan) - base_cmax,
-            float(trial.makespan),
+            float(trial_makespan) - base_cmax,
+            float(trial_makespan),
             float(placed.finish_time),
             int(slot_pos),
             str(machine_id),
         )
         if rule_name == "ECT":
-            score = (float(placed.finish_time), *common_tail)
+            # Earliest Completion Time: minimize resulting machine queue completion time
+            # so inserting ahead of later queued jobs cannot win by delaying downstream tail.
+            score = (mach_end, *common_tail)
         else:
             score = common_tail
         rows.append((score, (machine_id, int(slot_pos))))

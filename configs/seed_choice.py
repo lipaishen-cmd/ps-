@@ -29,6 +29,8 @@ def apply_selected_seed(
 
     try:
         if cli_raw is None:
+            if isinstance(selected_seed, bool):
+                raise ValueError(f"selected_seed 不能为布尔值：{selected_seed!r}。")
             chosen = validate_formal_seed(selected_seed)
             sys.argv = [sys.argv[0], *args_list, "--seed", str(chosen)]
             print(

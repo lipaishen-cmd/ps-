@@ -114,16 +114,37 @@ def load_records(paths: Sequence[Path]) -> List[Dict[str, Any]]:
     return records
 
 
+def register_methods(
+    extra_methods: Optional[Sequence[str]] = None,
+    extra_aliases: Optional[Dict[str, str]] = None,
+) -> None:
+    """Register additional method IDs and aliases without monkey-patching."""
+    if extra_methods:
+        METHOD_FAMILIES["external"] = tuple(extra_methods)
+        KNOWN_METHODS_SET = set(KNOWN_METHODS) | set(extra_methods)
+        globals()["KNOWN_METHODS"] = frozenset(KNOWN_METHODS_SET)
+    if extra_aliases:
+        METHOD_ALIASES.update(extra_aliases)
+
+
 def evaluate(
     records: Sequence[Dict[str, Any]],
     *,
     reference_method: str,
     required_seeds: Sequence[int],
+    extra_methods: Optional[Sequence[str]] = None,
+    extra_aliases: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
+    if extra_methods or extra_aliases:
+        register_methods(extra_methods=extra_methods, extra_aliases=extra_aliases)
     splits = {row["split"] for row in records}
     stages = {row["stage"] for row in records}
-    if len(splits) != 1 or len(stages) != 1:
-        raise ValueError(f"一次统一评估只能包含同一 split/stage；收到 split={splits}, stage={stages}")
+    if len(splits) != 1:
+        raise ValueError(f"一次统一评估只能包含同一 split；收到 split={splits}")
+    split_val = next(iter(splits))
+    if len(stages) != 1 and str(split_val).lower() != "test":
+        raise ValueError(f"非测试集评估只能包含单个 stage；收到 split={splits}, stage={stages}")
+    eval_stage = next(iter(stages)) if len(stages) == 1 else None
 
     grouped: Dict[int, Dict[str, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     for row in records:
@@ -152,8 +173,8 @@ def evaluate(
     aggregate = aggregate_reports(
         reports,
         reference_method=canonical_method(reference_method),
-        evaluation_split=next(iter(splits)),
-        evaluation_stage=next(iter(stages)),
+        evaluation_split=split_val,
+        evaluation_stage=eval_stage,
         required_seeds=required_seeds,
     )
     aggregate.update({

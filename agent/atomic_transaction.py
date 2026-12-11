@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENVIRONMENT_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", "environment"))
@@ -13,9 +13,9 @@ for _p in [_THIS_DIR, _ENVIRONMENT_DIR, _ROOT_DIR]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from data_models import Batch, Machine, MachineQueue, Order, Solution, allocate_uid
+from data_models import Batch, Machine, Order, Solution, allocate_uid
 from eligibility_builder import ALL_MACHINES
-from decoder import full_decode as decode
+from decoder import decode_machine, full_decode as decode
 from solution_lifecycle import normalize_solution
 
 
@@ -46,8 +46,19 @@ class OptionTransaction:
         self.event_time = float(event_time)
         self.frozen_uids = frozenset(int(uid) for uid in frozen_uids) if frozen_uids is not None else frozenset()
 
-        # 1. 解快照深克隆
+        # 1. 解快照深克隆并确保非空队列具有有效 prefix_cache
         self.snapshot: Solution = base_solution.copy()
+        for mid, queue in self.snapshot.machine_queues.items():
+            if queue.batches and not queue.prefix_cache:
+                mach = self.machines_dict.get(mid)
+                if mach is not None and all(b.order_id in self.orders_dict for b in queue.batches):
+                    decode_machine(
+                        queue=queue,
+                        orders_dict=self.orders_dict,
+                        machine=mach,
+                        event_time=self.event_time,
+                        frozen_uids=self.frozen_uids,
+                    )
 
         # 2. 为模板中的每个子批预分配全局稳定递增 u_id
         self.sub_batches: List[Batch] = [
@@ -117,12 +128,14 @@ class OptionTransaction:
         
         返回 True 表示插入格式合法，False 表示参数违规触发即时回滚。
         """
+        if self.is_finalized or self.is_committed or self.is_rolled_back:
+            return False
         if self.current_batch_idx >= self.total_sub_batches:
             return False
 
         curr_batch = self.sub_batches[self.current_batch_idx]
         mach = self.machines_dict.get(machine_id)
-        if mach is None or mach.pool_type != self.pool_type:
+        if mach is None or mach.pool_type != self.pool_type or machine_id not in self.snapshot.machine_queues:
             return False
         if machine_id not in self.order.eligible_machines:
             return False
@@ -139,9 +152,17 @@ class OptionTransaction:
         if slot_pos < tail or slot_pos > len(queue.batches):
             return False
 
-        # 赋值 machine_id 并插入队列指定插槽
+        # 赋值 machine_id 并插入队列指定插槽，实时刷新该机队列 prefix_cache
         curr_batch.machine_id = machine_id
         queue.insert_at(slot_pos, curr_batch)
+        if curr_batch.order_id in self.orders_dict:
+            decode_machine(
+                queue=queue,
+                orders_dict=self.orders_dict,
+                machine=mach,
+                event_time=self.event_time,
+                frozen_uids=self.frozen_uids,
+            )
 
         # 记录临时微观转移
         transition = {
@@ -162,27 +183,41 @@ class OptionTransaction:
     def validate_snapshot_integrity(self) -> Tuple[bool, List[str]]:
         """
         轻量级校验快照解的物理完整性（无副作用）：
-          1. 主轴容量不超限；
-          2. 机器资格满足；
-          3. 活跃 u_id 唯一无重复；
-          4. 资源池同池隔离。
+          1. 同池隔离；
+          2. 主轴容量与正整数合法性；
+          3. 机器资格满足；
+          4. 活跃 u_id 唯一无重复与队列归属一致；
+          5. 目标拆批订单需求守恒（sum(stack_count) == order.W）。
         """
         errors = []
         seen_uids = set()
+        target_order_stack = 0
         for mid, queue in self.snapshot.machine_queues.items():
             mach = self.machines_dict.get(mid)
             if not mach:
                 errors.append(f"未知机器: {mid}")
                 continue
+            if mach.pool_type != self.pool_type:
+                errors.append(f"机器 {mid} 资源池 {mach.pool_type} 与事务池 {self.pool_type} 不一致")
             for b in queue.batches:
                 if b.u_id in seen_uids:
                     errors.append(f"重复批次 u_id: {b.u_id}")
                 seen_uids.add(b.u_id)
-                if b.stack_count > mach.spindles:
+                if b.machine_id != mid:
+                    errors.append(f"批次 {b.u_id} 在机器 {mid} 队列但 machine_id={b.machine_id!r}")
+                if isinstance(b.stack_count, bool) or not isinstance(b.stack_count, int) or b.stack_count <= 0:
+                    errors.append(f"批次 {b.u_id} stack_count={b.stack_count!r} 非正整数")
+                elif b.stack_count > mach.spindles:
                     errors.append(f"批次 {b.u_id} 叠数 {b.stack_count} 超过机器 {mid} 容量 {mach.spindles}")
+                if b.order_id == self.order.order_id and isinstance(b.stack_count, int) and not isinstance(b.stack_count, bool):
+                    target_order_stack += b.stack_count
                 b_order = self.orders_dict.get(b.order_id)
                 if not b_order or mid not in b_order.eligible_machines:
                     errors.append(f"机器 {mid} 不具备加工订单 {b.order_id} 资格")
+        if self.order.order_id in self.orders_dict and target_order_stack != self.order.W:
+            errors.append(
+                f"订单 {self.order.order_id} 需求不守恒: 快照叠板和={target_order_stack} != W={self.order.W}"
+            )
         return (len(errors) == 0, errors)
 
     def commit(self) -> Tuple[bool, Solution, List[dict]]:

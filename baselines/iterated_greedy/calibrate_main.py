@@ -1,4 +1,4 @@
-"""Measure actual CPU main-policy event decisions for the 事件级 IG 10x budget."""
+"""Measure actual CPU main-policy event decisions for the 事件级 IG 1x/10x budgets."""
 from __future__ import annotations
 
 import argparse
@@ -45,9 +45,11 @@ def main(argv=None):
 
     def make_runner(path):
         manager = _build_manager(str(path), config.baseline())
+        manager.scope_mode = str(getattr(trainer, "scope_mode", manager.scope_mode))
         return manager, DynamicTwoAgentRunner(manager, trainer.hgnn, trainer.manager_policy,
             trainer.worker_policy, value_critic=trainer.shared_critic, device=torch.device("cpu"),
-            max_templates=config.max_partition_templates)
+            max_templates=config.max_partition_templates,
+            template_mode=str(getattr(trainer, "template_mode", "exact_dominance")))
 
     # One discarded event on a fresh manager warms up kernels; no weights or replay buffer change.
     warm_manager, warm_runner = make_runner(scenarios[0]["path"])
@@ -98,6 +100,8 @@ def main(argv=None):
     write_json(csv_path.with_suffix(".meta.json"), {"source_sha256": source_hash(),
         "config_sha256": config.digest(), "machine": machine_info(config), "csv_sha256": sha256(csv_path),
         "timing_scope": "trigger_to_commit_cpu_wall", "method_id": "AD-HG-DAPPO",
+        "scope_mode": str(getattr(trainer, "scope_mode", "causal_physics")),
+        "template_mode": str(getattr(trainer, "template_mode", "exact_dominance")),
         "checkpoint_path": str(checkpoint), "checkpoint_sha256": sha256(checkpoint),
         "torch": torch.__version__, "warmup_events_excluded": 1, "arguments": vars(args)})
     print(f"Artifacts: {output}")

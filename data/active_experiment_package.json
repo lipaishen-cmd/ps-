@@ -1,0 +1,27 @@
+{
+  "contract_version": "PCB_DYNAMIC_THREE_GROUP_18_6_6_V20261027",
+  "selection_policy": "SOLE_ACTIVE_DYNAMIC_EXPERIMENT_DATASET",
+  "dataset_relative_path": "data/dynamic_scenarios",
+  "manifest_filename": "dataset_manifest.json",
+  "manifest_version": "PCB_DYNAMIC_THREE_GROUP_18_6_6_V20261027",
+  "manifest_sha256": "4e7c0b067845d06400daf5239bfef06f4a97eaf23e167a1caf3db0149a0e6710",
+  "source_workbook": {
+    "name": "测试数据V0826(2).xlsx",
+    "sha256": "4ea706c8d3323083cd7c5e9d2cd15f5d3f7822b684ce0583a682988682358a4b",
+    "total_verified_orders": 100,
+    "authentic_drill_lots": 94,
+    "excluded_backdrill_lots": 6,
+    "scope": "测试数据V0826(2).xlsx authentic workshop drilling lots (94 Pool-D drill + 6 Pool-B backdrill isolated)"
+  },
+  "expected_scenarios": {
+    "train": 18,
+    "val": 6,
+    "test": 36
+  },
+  "data_evidence_status": "PRE_FORMAL_ONLY_PROXY_DATA",
+  "eligibility_policy": {
+    "policy_id": "PCB_DYNAMIC_GRADE_TO_MACHINE_V20261022",
+    "relative_path": "data/eligibility_policy_v20261022.json",
+    "sha256": "3a0163df452dacc82cbb5bada00a814d477d14c564089092be3a6b0134c8df18"
+  }
+}

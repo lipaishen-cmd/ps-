@@ -127,16 +127,16 @@ def _safe_int(val, field: str, order_id, sheet: str) -> int:
 
 
 def _safe_float(val, field: str, order_id, sheet: str) -> float:
-    """安全转换为正实数"""
+    """安全转换为有限正实数"""
     try:
         v = float(str(val))
-        if v <= 0:
-            raise ValueError(f"值 {val} 不是正实数")
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError(f"值 {val} 不是有限正实数")
         return v
     except Exception:
         raise ValueError(
             f"字段 '{field}' 解析失败：Sheet='{sheet}', order_id='{order_id}', "
-            f"原始值='{val}'。规范要求此字段为正实数，禁止以 0 替代。"
+            f"原始值='{val}'。规范要求此字段为有限正实数，禁止以 0 或 NaN/Inf 替代。"
         )
 
 
@@ -168,14 +168,17 @@ def load_sheet(
         )
 
     wb = openpyxl.load_workbook(filepath, data_only=True)
-    if sheet_name not in wb.sheetnames:
-        raise ValueError(
-            f"Sheet '{sheet_name}' 不存在于文件 '{filepath}'。"
-            f"可用 Sheet：{wb.sheetnames}"
-        )
+    try:
+        if sheet_name not in wb.sheetnames:
+            raise ValueError(
+                f"Sheet '{sheet_name}' 不存在于文件 '{filepath}'。"
+                f"可用 Sheet：{wb.sheetnames}"
+            )
 
-    ws = wb[sheet_name]
-    rows = list(ws.iter_rows(values_only=True))
+        ws = wb[sheet_name]
+        rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
 
     if len(rows) < 2:
         raise ValueError(
@@ -197,6 +200,7 @@ def load_sheet(
         )
 
     orders: List[Order] = []
+    seen_order_ids: set = set()
     d1_errors: List[str] = []
 
     for row_idx, row in enumerate(rows[1:], start=2):  # 从第 2 行（数据行）开始
@@ -213,6 +217,11 @@ def load_sheet(
             continue  # 跳过空订单行
 
         order_id_str = str(raw_order_id).strip()
+        if order_id_str in seen_order_ids:
+            raise ValueError(
+                f"Sheet '{sheet_name}' 第 {row_idx} 行发现重复订单编号 '{order_id_str}'。"
+            )
+        seen_order_ids.add(order_id_str)
         process_type_raw = str(get("process_type")).strip()
 
         # 标准化生产工步
@@ -238,10 +247,16 @@ def load_sheet(
         # 计算 W（规范数据关系 D1）
         W_computed = math.ceil(Q / S)
 
-        # TC-01：核验 Excel 叠数列
+        # TC-01：核验 Excel 叠数列（有叠数列时不允许留空绕过 D1 校验）
         if has_W_col and verify_W:
             W_excel_raw = get("W_excel")
-            if W_excel_raw is not None and str(W_excel_raw).strip() != "":
+            if W_excel_raw is None or str(W_excel_raw).strip() == "":
+                d1_errors.append(
+                    f"  Sheet='{sheet_name}' Row={row_idx} "
+                    f"Order='{order_id_str}': "
+                    f"Excel物理叠板单元数为空，无法验证 D1 (ceil({Q}/{S})={W_computed})"
+                )
+            else:
                 W_excel = _safe_int(W_excel_raw, "物理叠板单元数", order_id_str, sheet_name)
                 if W_excel != W_computed:
                     d1_errors.append(
@@ -250,13 +265,11 @@ def load_sheet(
                         f"Excel物理叠板单元数={W_excel} vs 程序计算ceil({Q}/{S})={W_computed}"
                     )
 
-        # 效率合法值检查（规范 3.4 节：不强制覆盖其他合法值）
+        # 效率合法值检查（与 Order.__post_init__ 及动态校验保持严格一致）
         if efficiency not in VALID_EFFICIENCIES:
-            warnings.warn(
-                f"Sheet '{sheet_name}' Order '{order_id_str}': "
-                f"加工效率 {efficiency} 不在预期值 {VALID_EFFICIENCIES} 中，"
-                f"视为合法参数继续使用（规范 3.4 节）。",
-                UserWarning,
+            raise ValueError(
+                f"Sheet '{sheet_name}' Row {row_idx} Order '{order_id_str}': "
+                f"加工效率 {efficiency} 非法，必须为 {VALID_EFFICIENCIES} 之一。"
             )
 
         raw_grade = ""
@@ -265,7 +278,7 @@ def load_sheet(
             if grade_raw is not None:
                 raw_grade = str(grade_raw).strip()
 
-        # 动态重调度字段解析
+        # 动态重调度字段解析（拒绝静默吞异常回退为 0/None）
         exp_arr_raw = get("expected_arrival_time")
         if exp_arr_raw is not None and str(exp_arr_raw).strip() != "":
             exp_arr_str = str(exp_arr_raw).strip()
@@ -273,12 +286,8 @@ def load_sheet(
                 expected_arrival_time = None
                 is_forecasted = False
             else:
-                try:
-                    expected_arrival_time = float(exp_arr_str)
-                    is_forecasted = True
-                except Exception:
-                    expected_arrival_time = None
-                    is_forecasted = False
+                expected_arrival_time = float(exp_arr_str)
+                is_forecasted = True
         else:
             expected_arrival_time = 0.0
             is_forecasted = True
@@ -287,16 +296,18 @@ def load_sheet(
         priority = str(pri_raw).strip() if pri_raw is not None and str(pri_raw).strip() != "" else "普通"
 
         act_arr_raw = get("actual_arrival_time")
-        try:
-            actual_arrival_time = float(act_arr_raw) if act_arr_raw is not None and str(act_arr_raw).strip() != "" else 0.0
-        except Exception:
-            actual_arrival_time = 0.0
+        actual_arrival_time = (
+            float(str(act_arr_raw).strip())
+            if act_arr_raw is not None and str(act_arr_raw).strip() != ""
+            else 0.0
+        )
 
         rel_raw = get("release_time")
-        try:
-            release_time = float(rel_raw) if rel_raw is not None and str(rel_raw).strip() != "" else actual_arrival_time
-        except Exception:
-            release_time = actual_arrival_time
+        release_time = (
+            float(str(rel_raw).strip())
+            if rel_raw is not None and str(rel_raw).strip() != ""
+            else actual_arrival_time
+        )
 
         ev_id_raw = get("event_id")
         event_id = str(ev_id_raw).strip() if ev_id_raw is not None and str(ev_id_raw).strip() != "" else None
@@ -305,10 +316,11 @@ def load_sheet(
         status = str(status_raw).strip() if status_raw is not None and str(status_raw).strip() != "" else "初始"
 
         due_raw = get("due_date")
-        try:
-            due_date = float(due_raw) if due_raw is not None and str(due_raw).strip() != "" else None
-        except Exception:
-            due_date = None
+        due_date = (
+            float(str(due_raw).strip())
+            if due_raw is not None and str(due_raw).strip() != ""
+            else None
+        )
 
         try:
             order = Order(
@@ -378,7 +390,10 @@ def load_file(
         raise FileNotFoundError(f"数据文件 '{filepath}' 不存在。")
 
     wb = openpyxl.load_workbook(filepath, data_only=True)
-    all_sheets = wb.sheetnames
+    try:
+        all_sheets = wb.sheetnames
+    finally:
+        wb.close()
 
     # 自动过滤工艺表（规范 3.1 节：数据 Sheet 均命名为 Sheet1~Sheet5）
     # 工艺表（"钻孔工艺"、"背钻工艺"）不包含订单数据，自动跳过
@@ -418,8 +433,9 @@ def _find_default_base_dir() -> str:
     if os.path.exists(os.path.join(this_dir, "test_1.xlsx")):
         return this_dir
     parent_dir = os.path.abspath(os.path.join(this_dir, ".."))
-    if os.path.exists(os.path.join(parent_dir, "test_1.xlsx")):
-        return parent_dir
+    for cand in (parent_dir, os.path.join(parent_dir, "data", "test_samples")):
+        if os.path.exists(os.path.join(cand, "test_1.xlsx")):
+            return cand
     return "."
 
 
@@ -435,41 +451,3 @@ def load_test1(base_dir: Optional[str] = None, verify_W: bool = True) -> Dict[st
     return load_file(path, sheet_names=["Sheet1", "Sheet2", "Sheet3", "Sheet4", "Sheet5"], verify_W=verify_W)
 
 
-def load_test2(base_dir: Optional[str] = None, verify_W: bool = True) -> Dict[str, List[Order]]:
-    """
-    加载 test_2.xlsx（多工序，含钻孔与背钻订单，实验 6~10，规范 3.3 节）
-
-    返回：{"Sheet1": [...], "Sheet2": [...], ..., "Sheet5": [...]}
-    """
-    if base_dir is None:
-        base_dir = _find_default_base_dir()
-    path = os.path.join(base_dir, "test_2.xlsx")
-    return load_file(path, sheet_names=["Sheet1", "Sheet2", "Sheet3", "Sheet4", "Sheet5"], verify_W=verify_W)
-
-
-def get_experiment_mapping(filename: str) -> Dict[str, int]:
-    """
-    返回 Sheet 名 -> 实验编号的映射（规范 3.2 & 3.3 节）。
-
-    Sheet1 订单数最多（最大规模实验），实验编号最大：
-      test_1: Sheet1→实验5, Sheet2→实验4, ..., Sheet5→实验1
-      test_2: Sheet1→实验10, Sheet2→实验9, ..., Sheet5→实验6
-    """
-    if "test_1" in filename or "test1" in filename:
-        return {f"Sheet{i}": 6 - i for i in range(1, 6)}  # Sheet1→5, Sheet5→1
-    elif "test_2" in filename or "test2" in filename:
-        return {f"Sheet{i}": 11 - i for i in range(1, 6)}  # Sheet1→10, Sheet5→6
-    else:
-        return {f"Sheet{i}": i for i in range(1, 6)}
-
-
-if __name__ == "__main__":
-    print("=== 正在运行 data_loader.py 独立数据加载测试 ===")
-    t1 = load_test1()
-    total_t1 = sum(len(v) for v in t1.values())
-    print(f"test_1.xlsx: 成功加载 {len(t1)} 个 Sheet, 共 {total_t1} 条订单, D1 叠数核验 100% 通过")
-
-    t2 = load_test2()
-    total_t2 = sum(len(v) for v in t2.values())
-    print(f"test_2.xlsx: 成功加载 {len(t2)} 个 Sheet, 共 {total_t2} 条订单, D1 叠数核验 100% 通过")
-    print("=== data_loader.py 运行正常，无任何报错 ===")

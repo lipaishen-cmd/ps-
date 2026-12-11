@@ -1,13 +1,12 @@
-"""分批候选模板上限 N_max 与机台指派动作掩码结构诊断。"""
+"""精确非支配拆批模板（Exact Dominance）与机台指派硬动作掩码结构诊断。"""
 
 from __future__ import annotations
 
 import json
-import math
 import os
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -22,34 +21,24 @@ for p in (_PROJECT_ROOT, _ENVIRONMENT_DIR, _AGENT_DIR):
         sys.path.insert(0, p)
 
 import torch
-from data_models import Machine, Order, MACHINE_CONFIGS, POOL_D, POOL_B
 from data_loader import load_test1
+from data_models import Order
+from eligibility_builder import ALL_MACHINES
+from partition_template_generator import (
+    DEFAULT_TEMPLATE_MODE,
+    PARTITION_GENERATOR_VERSION,
+    TEMPLATE_MODE_EXACT_DOMINANCE,
+    TEMPLATE_MODE_UNPRUNED,
+    generate_partition_templates,
+)
 from worker_policy import WorkerPolicy
-
-
-def compute_admissible_partitions(w: int, max_spindles: int = 6) -> List[Tuple[int, ...]]:
-    """递归生成满足主轴容量上界的全部合法整数拆分方案。"""
-    res: List[Tuple[int, ...]] = []
-
-    def backtrack(remain: int, max_val: int, current: List[int]):
-        if remain == 0:
-            res.append(tuple(current))
-            return
-        for val in range(min(remain, max_val), 0, -1):
-            backtrack(remain - val, val, current + [val])
-
-    backtrack(w, max_spindles, [])
-    # 按学术三级准则排序：子批数量升序 -> 首批容量降序 -> 序列字典序升序
-    res.sort(key=lambda t: (len(t), -t[0], t))
-    return res
 
 
 def calibrate_templates_and_masks() -> Dict:
     print("=" * 80)
-    print("【结构诊断 3】分批候选模板上限 N_max 与微观机台指派动作掩码")
+    print("【结构诊断 3】精确非支配拆批模板集合 P_i^* 与微观机台指派动作掩码")
     print("=" * 80)
 
-    # 1. 代理数据包样本加载；不得解释为现场实测标定
     samples_dir = os.path.join(_PROJECT_ROOT, "data", "test_samples")
     if not os.path.exists(os.path.join(samples_dir, "test_1.xlsx")):
         samples_dir = _PROJECT_ROOT
@@ -59,50 +48,62 @@ def calibrate_templates_and_masks() -> Dict:
     for s_orders in sheet_dict.values():
         orders.extend(s_orders)
 
-    unique_w = sorted(list(set(o.W for o in orders)))
-    print(f"数据源: test_1.xlsx | 工单叠板单元数 W_i 离散取值种数: {len(unique_w)} | 取值范围: [{min(unique_w)}, {max(unique_w)}]")
+    by_w_and_tiers: Dict[tuple, Order] = {}
+    for o in orders:
+        key = (int(o.W), tuple(sorted(o.eligible_machines)))
+        if key not in by_w_and_tiers:
+            by_w_and_tiers[key] = o
+    sample_orders = sorted(by_w_and_tiers.values(), key=lambda o: (o.W, o.order_id))
 
-    # 2. 标定检验 1：拆分模板空间分布与 N_max = 16 覆盖特性
-    print("\n--- [检验 1] 拆分模板空间规模与 N_max = 16 截断敏感度分析 ---")
-    print(f"{'W_i':>6} | {'全拆分总数':>12} | {'截断保留数':>12} | {'覆盖比率':>10} | {'前3项典型分批模板序列'}")
-    print("-" * 75)
+    print(
+        f"数据源: test_1.xlsx | 唯一 (W_i, 合格机台) 组合数: {len(sample_orders)}"
+    )
+    print("\n--- [检验 1] 全整数划分 vs 精确非支配模板集 P_i^* 压缩对照 ---")
+    print(f"{'W_i':>6} | {'全划分数':>10} | {'P_i^*规模':>10} | {'保留比例':>10} | {'典型精确非支配模板'}")
+    print("-" * 80)
 
     distribution_records = []
-    for w in unique_w:
-        all_splits = compute_admissible_partitions(w, max_spindles=6)
-        total_n = len(all_splits)
-        retained = all_splits[:16]
-        cov_ratio = 16 / total_n if total_n > 16 else 1.0
+    for order in sample_orders:
+        unpruned = generate_partition_templates(
+            order, machines=ALL_MACHINES, mode=TEMPLATE_MODE_UNPRUNED
+        )
+        exact_nd = generate_partition_templates(
+            order, machines=ALL_MACHINES, mode=TEMPLATE_MODE_EXACT_DOMINANCE
+        )
+        assert len(exact_nd) >= 1 and len(exact_nd) <= len(unpruned)
+        ratio = len(exact_nd) / max(1, len(unpruned))
+        top3 = str(exact_nd[:3]) if len(exact_nd) >= 3 else str(exact_nd)
+        distribution_records.append(
+            {
+                "order_id": order.order_id,
+                "W_i": int(order.W),
+                "unpruned_count": len(unpruned),
+                "exact_nondominated_count": len(exact_nd),
+                "retention_ratio": round(ratio, 4),
+                "sample_templates": [list(t) for t in exact_nd[:5]],
+            }
+        )
+        print(
+            f"{order.W:>6} | {len(unpruned):>10} | {len(exact_nd):>10} | "
+            f"{ratio*100:>9.1f}% | {top3}"
+        )
 
-        top3 = str(retained[:3]) if len(retained) >= 3 else str(retained)
-        distribution_records.append({
-            "W_i": w,
-            "total_partitions": total_n,
-            "retained_count": len(retained),
-            "retained_templates": [list(t) for t in retained[:5]]
-        })
-        print(f"{w:>6} | {total_n:>12} | {len(retained):>12} | {cov_ratio*100:>9.1f}% | {top3}")
-
-    print(f"\n  [结构结论] W_i ≤ 7 范围内分批方案完全由 N_max = 16 完整覆盖（覆盖率 100%）；")
-    print(f"             W_i ≥ 8 较大工单经三级准则截断后，均严格保留了换型开销最小的宏观大子批组合。")
-    print(f"             候选上限 N_max = 16 保持候选规模有界；本检验不证明解质量最优或无损。")
-
-    # 3. 标定检验 2：微观指派动作空间硬掩码阻断机制实测
     print("\n--- [检验 2] PlacementPolicy 微观动作空间硬掩码合法性实测 ---")
     d_h = 32
     worker = WorkerPolicy(d_batch=d_h, d_slot=d_h, d_hidden=d_h)
 
-    # 构造测试状态：待指派子批规模 B_b = 6 (仅 6 轴机 D1~D3 合法；2轴机 D4~D8 超限；B1~B2 跨池)
     h_batch = torch.randn(1, d_h)
     slot_keys = [
-        ("D1", 0), ("D2", 0), ("D3", 0),  # 合法插槽 (Pool D, 6主轴机台)
-        ("D4", 0), ("D5", 0),              # 非法插槽 1: 容量超限 (Pool D, 2主轴机台, B_b=6 > 2)
-        ("B1", 0), ("B2", 0),              # 非法插槽 2: 资源池跨界违规 (Pool B 机台)
+        ("D1", 0), ("D2", 0), ("D3", 0),
+        ("D4", 0), ("D5", 0),
+        ("B1", 0), ("B2", 0),
     ]
     h_slots = torch.randn(len(slot_keys), d_h)
     valid_slots = [("D1", 0), ("D2", 0), ("D3", 0)]
 
-    dist, logits = worker(h_batch=h_batch, h_slots=h_slots, slot_keys=slot_keys, valid_slots=valid_slots)
+    dist, _ = worker(
+        h_batch=h_batch, h_slots=h_slots, slot_keys=slot_keys, valid_slots=valid_slots
+    )
     probs = dist.probs.detach().numpy().flatten()
 
     print(f"{'插槽机台标识':>14} | {'机台主轴容量':>12} | {'掩码合法性':>10} | {'Softmax采样概率':>16} | {'动作空间约束'}")
@@ -112,43 +113,54 @@ def calibrate_templates_and_masks() -> Dict:
         m_cap = 6 if m_name in ("D1", "D2", "D3") else 2
         p_val = probs[idx]
         is_legal = 1 if key in valid_slots else 0
-        tag = "满足全部物理约束" if is_legal == 1 else ("主轴容量超限阻断" if "D" in m_name else "加工池物理隔离阻断")
+        tag = (
+            "满足全部物理约束"
+            if is_legal == 1
+            else ("主轴容量超限阻断" if "D" in m_name else "加工池物理隔离阻断")
+        )
         key_str = f"{key[0]}_slot{key[1]}"
         print(f"{key_str:>14} | {m_cap:>12} | {is_legal:>10} | {p_val:>16.6f} | {tag}")
         if is_legal == 0:
             assert p_val < 1e-9, f"动作掩码失效：非法动作 {key} 概率非零 ({p_val})！"
 
-    print(f"\n  [验证通过] 硬动作掩码实测: 非法插槽 Softmax 采样概率恒等于 0.000000，物理边界 100% 闭合。")
+    print("\n  [验证通过] 硬动作掩码实测: 非法插槽 Softmax 采样概率恒等于 0.000000，物理边界 100% 闭合。")
 
     print("\n" + "=" * 80)
     print("【结构诊断结果】")
-    print("  1. 当前配置 N_max = 16；本脚本只报告模板覆盖和截断，不证明其性能最优；")
-    print("  2. 给定测试状态下，非法插槽概率为零；仍需全场景性质测试覆盖资格、容量与池隔离；")
-    print("  3. 正式参数敏感性须用冻结数据、冻结检查点和多种子评测完成。")
+    print(f"  1. 当前默认模板模式: {DEFAULT_TEMPLATE_MODE} ({PARTITION_GENERATOR_VERSION})，无人工 Top-K 数量截断超参；")
+    print("  2. 给定测试状态下，非法插槽概率为零；精确非支配无损性证明见 tests/test_hgnn_and_ppo.py。")
     print("=" * 80)
 
     out_dir = os.path.join(_PROJECT_ROOT, "result", "参数标定")
     os.makedirs(out_dir, exist_ok=True)
-    out_file = os.path.join(out_dir, "标定结果_分批候选模板上限N_max与机台指派动作空间掩码.json")
+    out_file = os.path.join(out_dir, "标定结果_精确非支配拆批模板与机台指派动作掩码.json")
     with open(out_file, "w", encoding="utf-8") as f:
-        json.dump({
-            "target": "N_max and Placement Action Masks",
-            "configured_n_max": 16,
-            "truncation_rule": "fewest_subbatches_asc -> largest_first_desc -> lexicographical",
-            "mask_observation": "zero probability on illegal actions in the constructed diagnostic state",
-            "distribution_summary": distribution_records[:8],
-            "status": "STRUCTURAL_DIAGNOSTIC_ONLY",
-            "performance_calibration_completed": False,
-            "limitations": [
-                "代理数据包不是现场测量标定证据。",
-                "随机嵌入只用于验证掩码数值行为，不用于推断调度性能。",
-                "N_max=16 的解质量、速度权衡与统计最优性尚未评测。"
-            ],
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
-        }, f, indent=2, ensure_ascii=False)
+        json.dump(
+            {
+                "target": "Exact Capacity-Tier Nondominated Templates and Placement Action Masks",
+                "template_mode": DEFAULT_TEMPLATE_MODE,
+                "partition_generator_version": PARTITION_GENERATOR_VERSION,
+                "mask_observation": "zero probability on illegal actions in the constructed diagnostic state",
+                "distribution_summary": distribution_records[:10],
+                "status": "STRUCTURAL_DIAGNOSTIC_ONLY",
+                "performance_calibration_completed": False,
+                "limitations": [
+                    "代理数据包不是现场测量标定证据。",
+                    "随机嵌入只用于验证掩码数值行为，不用于推断调度性能。",
+                ],
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
 
     print(f"标定数据已完整记录至: {out_file}\n")
-    return {"ok": True, "n_max": 16}
+    return {
+        "ok": True,
+        "template_mode": DEFAULT_TEMPLATE_MODE,
+        "partition_generator_version": PARTITION_GENERATOR_VERSION,
+    }
 
 
 if __name__ == "__main__":

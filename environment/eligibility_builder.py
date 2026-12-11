@@ -83,10 +83,13 @@ def _parse_drill_grade(grade_str: str, order_id: str, *, strict: bool = True) ->
     """
     grade_str = grade_str.strip()
 
-    # 检查是否为精确机台指定（包含大写 D 后跟数字）
-    if grade_str.startswith("D") or "," in grade_str:
+    # 检查是否为精确机台指定（包含 D/d 后跟数字，或逗号分隔机台）
+    upper_grade = grade_str.upper()
+    if upper_grade.startswith("D") or "," in grade_str:
         # 精确机台解析
-        candidates = [g.strip() for g in grade_str.split(",")]
+        candidates = [g.strip().upper() for g in grade_str.split(",")]
+        if any(not mid for mid in candidates):
+            raise ValueError(f"Order {order_id}: 精确机台指定 '{grade_str}' 含空项。")
         valid = []
         for mid in candidates:
             if mid in ALL_MACHINES and ALL_MACHINES[mid].pool_type == POOL_D:
@@ -96,7 +99,7 @@ def _parse_drill_grade(grade_str: str, order_id: str, *, strict: bool = True) ->
                     f"Order {order_id}: 指定机台 '{mid}' 不在 Pool D 机器列表中，"
                     f"合法 Pool D 机器为 {POOL_D_MACHINES}"
                 )
-        return sorted(valid)
+        return sorted(set(valid))
 
     # 等级字符串解析
     normalized = grade_str.upper().strip()
@@ -111,8 +114,6 @@ def _parse_drill_grade(grade_str: str, order_id: str, *, strict: bool = True) ->
         if normalized.replace(" ", "") == key:
             return sorted(_GRADE_MAP[key])
 
-    # 当前项目不再保留“未知等级默认全机可用”的静默放宽路径。该路径会把
-    # 输入错误解释成更大的可行域，违反活动合同中的资格冻结要求。
     raise ValueError(
         f"Order {order_id}: 无法解析钻机等级字段 '{grade_str}'；"
         f"合法值为 {sorted(_GRADE_MAP)} 或 Pool D 指定机台。"
@@ -177,16 +178,6 @@ def build_eligibility_matrix(orders: List[Order], *, strict: bool = True) -> Dic
         order.eligible_machines = eligible  # 同步写入订单对象
         matrix[order.order_id] = eligible
     return matrix
-
-
-def get_pool_machines(pool_type: str) -> List[str]:
-    """返回指定资源池的全部机器 ID 列表"""
-    if pool_type == POOL_D:
-        return POOL_D_MACHINES
-    elif pool_type == POOL_B:
-        return POOL_B_MACHINES
-    else:
-        raise ValueError(f"未知资源池类型 '{pool_type}'，合法值为 '{POOL_D}' 或 '{POOL_B}'")
 
 
 def validate_cross_pool_isolation(orders: List[Order]) -> None:

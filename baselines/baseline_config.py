@@ -22,7 +22,7 @@ def find_project_root() -> str:
     return str(_PROJECT_ROOT)
 
 
-def resolve_layer_paths(root: str) -> List[str]:
+def resolve_project_paths(root: str) -> List[str]:
     """Expose only the project root and its environment/agent dependencies."""
     root_path = Path(root).resolve()
     paths = [str(root_path)]
@@ -35,13 +35,13 @@ def resolve_layer_paths(root: str) -> List[str]:
 
 for _p in [
     str(_THIS_DIR),
-    str(_THIS_DIR / "configs"),
-    *resolve_layer_paths(str(_PROJECT_ROOT)),
+    *resolve_project_paths(str(_PROJECT_ROOT)),
 ]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 from configs.experiment_protocol import FORMAL_SEED_COUNT
+from scope_selector import DEFAULT_SCOPE_MODE, VALID_SCOPE_MODES
 
 
 # 1. Rule Decision Contract
@@ -49,7 +49,7 @@ from configs.experiment_protocol import FORMAL_SEED_COUNT
 _SHARED_PHYSICS = {
     "active_manifest": True,
     "event_manager": "DynamicEventManager",
-    "scope": {"k_seed": 5, "k_scope": 8, "delta_k": 4},
+    "scope": {"k_seed": 5, "k_scope": 8, "delta_k": 4, "scope_mode": DEFAULT_SCOPE_MODE},
     "time_model": "authoritative_time_model",
     "decoder": "shared_full_decode",
     "transaction_validator": "shared_atomic_validation",
@@ -134,6 +134,7 @@ class BaselineConfig:
     sheet_name: str = "Sheet1"
     pool_type: str = "Pool_D"
     formal_mode: bool = True
+    scope_mode: str = DEFAULT_SCOPE_MODE
     create_output_dirs: bool = True
 
     def __post_init__(self) -> None:
@@ -141,6 +142,8 @@ class BaselineConfig:
             raise ValueError("正式主设置要求 1 <= k_seed <= k_scope。")
         if self.delta_k <= 0:
             raise ValueError("delta_k 必须为正整数。")
+        if self.scope_mode not in VALID_SCOPE_MODES:
+            raise ValueError(f"未知 scope_mode={self.scope_mode!r}；允许值 {VALID_SCOPE_MODES}。")
         if not 1 <= self.max_partition_templates <= 16:
             raise ValueError("分批模板候选上限必须位于 1..16。")
         if not 0.0 < float(self.formal_min_completion_rate) <= 1.0:

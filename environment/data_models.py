@@ -5,6 +5,7 @@ Order.S 存储最大叠片层数 ML_i，Order.W 存储物理叠板单元数 S_i 
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
@@ -102,6 +103,8 @@ def _validate_positive_integer(value: object, field_name: str, order_id: str) ->
 
 def _validate_nonnegative_time(value: object, field_name: str, order_id: str) -> float:
     """Validate a finite, non-negative time value."""
+    if isinstance(value, bool):
+        raise ValueError(f"Order {order_id}: {field_name}={value!r} 不能为布尔值。")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -156,9 +159,13 @@ class Order:
                 f"合法值为 '{PROCESS_DRILL}' 或 '{PROCESS_BACKDRILL}'。"
             )
 
-        # 工艺数量字段必须是正整数；不再接受 int(float(x)) 式静默截断。
-        for field_name in ("Q", "S", "W", "N"):
-            _validate_positive_integer(getattr(self, field_name), field_name, str(self.order_id))
+        # 工艺数量字段必须为正整数。
+        self.Q = _validate_positive_integer(self.Q, "Q", str(self.order_id))
+        self.S = _validate_positive_integer(self.S, "S", str(self.order_id))
+        self.W = _validate_positive_integer(self.W, "W", str(self.order_id))
+        self.N = _validate_positive_integer(self.N, "N", str(self.order_id))
+        if isinstance(self.efficiency, bool):
+            raise ValueError(f"Order {self.order_id}: 加工效率不能为布尔值。")
         try:
             efficiency = float(self.efficiency)
         except (TypeError, ValueError) as exc:
@@ -167,7 +174,8 @@ class Order:
             raise ValueError(
                 f"Order {self.order_id}: 加工效率 {self.efficiency!r} 非法，必须为 {VALID_EFFICIENCIES} 之一。"
             )
-        _validate_positive_integer(self.H, "H", str(self.order_id))
+        self.efficiency = efficiency
+        self.H = _validate_positive_integer(self.H, "H", str(self.order_id))
 
         # 强制校验 W 与数据关系 D1（规范 3.2 节）
         expected_W = math.ceil(self.Q / self.S)
@@ -180,18 +188,26 @@ class Order:
             raise ValueError(
                 f"Order {self.order_id}: 优先级 '{self.priority}' 非法，必须为 {VALID_PRIORITIES} 之一。"
             )
-        actual_time = _validate_nonnegative_time(self.actual_arrival_time, "实际到达时刻", str(self.order_id))
-        release_time = _validate_nonnegative_time(self.release_time, "释放时刻", str(self.order_id))
-        if release_time < actual_time:
+        self.actual_arrival_time = _validate_nonnegative_time(
+            self.actual_arrival_time, "实际到达时刻", str(self.order_id)
+        )
+        self.release_time = _validate_nonnegative_time(
+            self.release_time, "释放时刻", str(self.order_id)
+        )
+        if self.release_time < self.actual_arrival_time:
             raise ValueError(
                 f"Order {self.order_id}: 释放时刻 {self.release_time} 不能早于实际到达时刻 {self.actual_arrival_time}。"
             )
         if self.expected_arrival_time is not None:
-            _validate_nonnegative_time(self.expected_arrival_time, "预计到达时刻", str(self.order_id))
-        elif self.is_forecasted:
-            raise ValueError(f"Order {self.order_id}: 未预报订单的预计到达时刻必须为 None，且 is_forecasted=False。")
-        if self.expected_arrival_time is None and self.is_forecasted:
-            raise ValueError(f"Order {self.order_id}: is_forecasted=True 时预计到达时刻不能为 None。")
+            self.expected_arrival_time = _validate_nonnegative_time(
+                self.expected_arrival_time, "预计到达时刻", str(self.order_id)
+            )
+        if isinstance(self.is_forecasted, bool) is False:
+            raise ValueError(f"Order {self.order_id}: is_forecasted 必须为 bool。")
+        if (self.expected_arrival_time is None) != (not self.is_forecasted):
+            raise ValueError(
+                f"Order {self.order_id}: expected_arrival_time={self.expected_arrival_time!r} 与 is_forecasted={self.is_forecasted!r} 不一致。"
+            )
         if self.event_id is not None and not str(self.event_id).strip():
             raise ValueError(f"Order {self.order_id}: event_id 不能为空字符串。")
         if self.instance_name is not None and not str(self.instance_name).strip():
@@ -201,7 +217,7 @@ class Order:
                 f"Order {self.order_id}: 状态 '{self.status}' 非法，必须为 {VALID_STATUSES} 之一。"
             )
         if self.due_date is not None:
-            _validate_nonnegative_time(self.due_date, "工序交付期", str(self.order_id))
+            self.due_date = _validate_nonnegative_time(self.due_date, "工序交付期", str(self.order_id))
             if self.due_date < self.actual_arrival_time:
                 raise ValueError(
                     f"Order {self.order_id}: 交付期 {self.due_date} 不能早于实际到达时刻 {self.actual_arrival_time}。"
@@ -247,14 +263,22 @@ class DynamicInsertEvent:
             raise ValueError(
                 f"DynamicInsertEvent {self.event_id}: 状态 '{self.status}' 非法。"
             )
-        _validate_nonnegative_time(self.actual_arrival_time, "实际到达时刻", self.event_id)
-        _validate_nonnegative_time(self.release_time, "释放时刻", self.event_id)
+        self.actual_arrival_time = _validate_nonnegative_time(
+            self.actual_arrival_time, "实际到达时刻", self.event_id
+        )
+        self.release_time = _validate_nonnegative_time(
+            self.release_time, "释放时刻", self.event_id
+        )
         if self.release_time < self.actual_arrival_time:
             raise ValueError(
                 f"DynamicInsertEvent {self.event_id}: 释放时刻不能早于实际到达时刻。"
             )
         if self.expected_arrival_time is not None:
-            _validate_nonnegative_time(self.expected_arrival_time, "预计到达时刻", self.event_id)
+            self.expected_arrival_time = _validate_nonnegative_time(
+                self.expected_arrival_time, "预计到达时刻", self.event_id
+            )
+        if isinstance(self.is_forecasted, bool) is False:
+            raise ValueError(f"DynamicInsertEvent {self.event_id}: is_forecasted 必须为 bool。")
         if (self.expected_arrival_time is None) != (not self.is_forecasted):
             raise ValueError(
                 f"DynamicInsertEvent {self.event_id}: expected_arrival_time 与 is_forecasted 不一致。"
@@ -338,12 +362,6 @@ def allocate_uid() -> int:
     return _uid_counter
 
 
-def reset_uid_counter(start: int = 0) -> None:
-    """仅测试代码可调用，重置计数器"""
-    global _uid_counter
-    _uid_counter = start
-
-
 @dataclass
 class Batch:
     """
@@ -359,10 +377,6 @@ class Batch:
     start_time: float = 0.0
     finish_time: float = 0.0
     processing_time: float = 0.0  # 由 time_model 计算，与 stack_count 无关
-
-    def as_tuple(self) -> Tuple[str, int, int, str]:
-        """返回染色体四元组 (order_id, u_id, stack_count, machine_id)"""
-        return (self.order_id, self.u_id, self.stack_count, self.machine_id)
 
 
 @dataclass
@@ -384,10 +398,14 @@ class MachineQueue:
 
     def insert_at(self, pos: int, batch: Batch) -> None:
         self.batches.insert(pos, batch)
+        if len(self.prefix_cache) > pos:
+            self.prefix_cache = self.prefix_cache[:pos]
 
     def remove(self, u_id: int) -> Optional[Batch]:
         for i, b in enumerate(self.batches):
             if b.u_id == u_id:
+                if len(self.prefix_cache) > i:
+                    self.prefix_cache = self.prefix_cache[:i]
                 return self.batches.pop(i)
         return None
 
@@ -422,7 +440,6 @@ class Solution:
 
     def copy(self) -> "Solution":
         """深拷贝，用于动态重调度事务操作前的状态快照（规范 9.14 节原子事务隔离与回滚）"""
-        import copy
         return copy.deepcopy(self)
 
 
@@ -442,5 +459,9 @@ class GlobalResult:
 
     @property
     def global_makespan(self) -> float:
-        """全局完工时间 = max(两池完工时间)（规范 7.1 节）"""
+        """全局完工时间 = max(活跃池完工时间)（规范 7.1 节）"""
+        if self.solution_D is not None and self.solution_B is None:
+            return self.makespan_D
+        if self.solution_B is not None and self.solution_D is None:
+            return self.makespan_B
         return max(self.makespan_D, self.makespan_B)

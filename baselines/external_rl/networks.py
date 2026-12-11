@@ -3,7 +3,9 @@ from torch import nn
 from torch.distributions import Categorical
 from manager_policy import ManagerPolicy
 from worker_policy import WorkerPolicy
+from graph_builder import PCBGraphBuilder
 
+EVENT_CONTEXT_DIM = PCBGraphBuilder.EVENT_CONTEXT_DIM
 DIMS={'pool':6,'order':17,'template':10,'subbatch':5,'machine':10,'slot':5}
 
 class AttentionEncoder(nn.Module):
@@ -19,7 +21,7 @@ class AttentionEncoder(nn.Module):
             for k,v in DIMS.items()
         })
         self.type_emb=nn.ParameterDict({k:nn.Parameter(torch.zeros(1,width)) for k in DIMS})
-        self.context=nn.Sequential(nn.Linear(5,width),nn.LayerNorm(width),nn.ReLU())
+        self.context=nn.Sequential(nn.Linear(EVENT_CONTEXT_DIM,width),nn.LayerNorm(width),nn.ReLU())
         self.slot_host_proj=nn.Sequential(nn.Linear(width,width),nn.LayerNorm(width),nn.ReLU())
         self.subbatch_order_proj=nn.Sequential(nn.Linear(width,width),nn.LayerNorm(width),nn.ReLU())
         self.template_order_proj=nn.Sequential(nn.Linear(width,width),nn.LayerNorm(width),nn.ReLU())
@@ -33,7 +35,7 @@ class AttentionEncoder(nn.Module):
         self.history_length=history
         self.history=[]
         if temporal:
-            self.history_proj=nn.Sequential(nn.Linear(sum(DIMS.values())+5,width),nn.LayerNorm(width),nn.ReLU())
+            self.history_proj=nn.Sequential(nn.Linear(sum(DIMS.values())+EVENT_CONTEXT_DIM,width),nn.LayerNorm(width),nn.ReLU())
             self.position=nn.Parameter(torch.zeros(history,width))
             self.transformer=nn.TransformerEncoder(nn.TransformerEncoderLayer(
                 width,4,2*width,dropout=0,batch_first=True),1,enable_nested_tensor=False)
@@ -69,7 +71,7 @@ class AttentionEncoder(nn.Module):
     def forward(self, graph):
         h={k:self.proj[k](graph[k].x.clone() if graph[k].x.is_inference() else graph[k].x)+self.type_emb[k] for k in DIMS}
         keys=list(h); sizes=[len(h[k]) for k in keys]
-        ctx=graph.event_context.reshape(1,5).to(h['pool'])
+        ctx=graph.event_context.reshape(1,EVENT_CONTEXT_DIM).to(h['pool'])
         if ctx.is_inference(): ctx=ctx.clone()
         h['pool']=h['pool']+self.context(ctx)
         self._inject_links(graph,h)

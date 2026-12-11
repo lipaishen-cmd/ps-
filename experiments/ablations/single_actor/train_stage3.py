@@ -20,7 +20,7 @@ for _p in (str(_THIS_DIR), str(_PROJECT_ROOT)):
 
 from configs.seed_choice import apply_selected_seed
 from train_single_actor import main
-SELECTED_SEED = 2
+SELECTED_SEED = 1
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""受影响域规模上限 K_scope 与初始子集规模 K_seed 结构诊断。"""
+"""确定性受影响域无损因果缩减与负荷均衡选域结构诊断。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -21,13 +21,22 @@ for p in (_PROJECT_ROOT, _ENVIRONMENT_DIR, _AGENT_DIR):
         sys.path.insert(0, p)
 
 from data_models import Batch, Machine, Order, Solution, MACHINE_CONFIGS, POOL_D
-from dynamic_validator import load_dynamic_orders_and_events
-from solution_lifecycle import create_empty_solution
 from decoder import full_decode
-from scope_selector import select_affected_domain
+from dynamic_validator import load_dynamic_orders_and_events
+from scope_selector import (
+    DEFAULT_SCOPE_MODE,
+    SCOPE_SELECTOR_VERSION,
+    extract_causal_candidate_domain,
+    select_physics_deficit_scope,
+)
+from solution_lifecycle import create_empty_solution
 
 
-def construct_initial_schedule(orders: List[Order], machines_dict: Dict[str, Machine], pool_type: str) -> Solution:
+def construct_initial_schedule(
+    orders: List[Order],
+    machines_dict: Dict[str, Machine],
+    pool_type: str,
+) -> Solution:
     """构建确定性初始基准排程（基于需求守恒与容量约束）。"""
     sol = create_empty_solution(pool_type)
     orders_dict = {o.order_id: o for o in orders}
@@ -59,115 +68,120 @@ def construct_initial_schedule(orders: List[Order], machines_dict: Dict[str, Mac
 
 
 def calibrate_scope_parameters() -> Dict:
-    print("=" * 80)
-    print("【参数标定 1】受影响域规模上限 K_scope 与初始子集规模 K_seed 灵敏度标定")
-    print("=" * 80)
+    print("=" * 85)
+    print("【结构诊断 1】无损因果边界缩减与负荷均衡确定性受影响域界定")
+    print("=" * 85)
 
-    scenario_path = os.path.join(_PROJECT_ROOT, "data", "dynamic_scenarios", "stage1", "val", "scenario_val_000.xlsx")
+    scenario_path = os.path.join(
+        _PROJECT_ROOT, "data", "dynamic_scenarios", "stage1", "val", "scenario_val_000.xlsx"
+    )
     init_orders, dyn_events = load_dynamic_orders_and_events(scenario_path, "Sheet1")
     pool_type = POOL_D
-    machines_dict = {cfg["machine_id"]: Machine(**cfg) for cfg in MACHINE_CONFIGS if cfg["pool_type"] == pool_type}
+    machines_dict = {
+        cfg["machine_id"]: Machine(**cfg)
+        for cfg in MACHINE_CONFIGS
+        if cfg["pool_type"] == pool_type
+    }
     orders_dict = {o.order_id: o for o in init_orders}
     for e in dyn_events:
         orders_dict[e.order.order_id] = e.order
 
     base_sol = construct_initial_schedule(init_orders, machines_dict, pool_type)
-    init_ms = base_sol.makespan
     total_batches = sum(len(q.batches) for q in base_sol.machine_queues.values())
-    print(f"输入实例: scenario_val_000.xlsx | 初始订单数: {len(init_orders)} | 批次总数: {total_batches} | 初始完工时间: {init_ms:.2f} min")
+    print(
+        f"输入实例: scenario_val_000.xlsx | 初始订单数: {len(init_orders)} | "
+        f"批次总数: {total_batches} | 初始完工时间: {base_sol.makespan:.2f} min"
+    )
 
-    event_0 = dyn_events[0]
-    t_e = float(event_0.actual_arrival_time)
-    print(f"动态事件: {event_0.event_id} | 到达时刻 t_e = {t_e:.2f} min | 新到达工单: {event_0.order.order_id} (W_i = {event_0.order.W})")
+    event_diagnostics: List[Dict] = []
+    print(
+        f"\n{'事件ID':>12} | {'t_e(min)':>9} | {'|U_old|':>7} | {'|C_g^e|':>7} | "
+        f"{'压缩比':>8} | {'无扰动最优':>10} | {'选域规模':>9} | {'时延(ms)':>9}"
+    )
+    print("-" * 92)
 
-    frozen_uids = frozenset(b.u_id for q in base_sol.machine_queues.values() for b in q.batches if float(b.start_time) < t_e)
-    unfrozen_total = total_batches - len(frozen_uids)
-    print(f"时空划分: 冻结批次集合规模 |F_g^e| = {len(frozen_uids)} | 既有未开始批次规模 |U_old,g^e| = {unfrozen_total}")
-
-    # 1. 扫描 K_scope 候选值
-    k_scope_candidates = [0, 2, 5, 8, 10, 15, unfrozen_total]
-    scan_results = []
-
-    print("\n--- [实验 1] K_scope 离散谱系扫描评估 (固定 K_seed = 5) ---")
-    print(f"{'K_scope':>8} | {'受影响批次数':>12} | {'受影响域占比':>12} | {'选择器时延(ms)':>14}")
-    print("-" * 80)
-
-    for k in k_scope_candidates:
+    for ev in dyn_events:
+        t_e = float(ev.actual_arrival_time)
+        frozen_uids = frozenset(
+            b.u_id
+            for q in base_sol.machine_queues.values()
+            for b in q.batches
+            if float(b.start_time) < t_e
+        )
         t0 = time.perf_counter()
-        scope_res = select_affected_domain(
+        causal = extract_causal_candidate_domain(
             solution=base_sol,
             event_time=t_e,
             frozen_uids=frozen_uids,
-            new_orders=[event_0.order],
+            new_orders=[ev.order],
             orders_dict=orders_dict,
             machines_dict=machines_dict,
-            k_scope=k,
+        )
+        sel_res = select_physics_deficit_scope(
+            solution=base_sol,
+            event_time=t_e,
+            frozen_uids=frozen_uids,
+            new_orders=[ev.order],
+            orders_dict=orders_dict,
+            machines_dict=machines_dict,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        n_affected = len(scope_res.affected_uids)
-        ratio = scope_res.scope_ratio
-
-        scan_results.append({
-            "k_scope": k,
-            "k_seed": 5,
-            "affected_count": n_affected,
-            "scope_ratio": round(ratio, 4),
-            "latency_ms": round(elapsed_ms, 3),
-            "makespan": None,
-            "improvement_pct": None,
-            "evidence_scope": "scope_selector_structural_diagnostic_only"
-        })
-
-        k_repr = str(k) if k < unfrozen_total else f"{k}(全未冻结)"
-        print(f"{k_repr:>8} | {n_affected:>12} | {ratio*100:>11.1f}% | {elapsed_ms:>14.3f}")
-
-    # 2. 扫描 K_seed 候选值
-    print("\n--- [实验 2] 初始子集规模 K_seed 灵敏度分析 (固定 K_scope = 8) ---")
-    print(f"{'K_seed':>8} | {'初始种子批次':>12} | {'闭包扩展批次':>12} | {'最终受影响规模':>14} | {'结构特性评估'}")
-    print("-" * 75)
-    for s in [1, 3, 5, 8]:
-        scope_res = select_affected_domain(
-            solution=base_sol,
-            event_time=t_e,
-            frozen_uids=frozen_uids,
-            new_orders=[event_0.order],
-            orders_dict=orders_dict,
-            machines_dict=machines_dict,
-            k_scope=8,
-            k_seed=s,
+        n_unfrozen = len(causal.unfrozen_old_uids)
+        n_cand = len(causal.candidate_uids)
+        comp_ratio = n_cand / max(1, n_unfrozen)
+        event_diagnostics.append(
+            {
+                "event_id": ev.event_id,
+                "event_time_min": round(t_e, 3),
+                "new_order_id": ev.order.order_id,
+                "unfrozen_old_count": n_unfrozen,
+                "causal_candidate_count": n_cand,
+                "compression_ratio": round(comp_ratio, 4),
+                "lower_bound_cmax": round(float(causal.lower_bound_cmax), 3),
+                "zero_disturbance_optimal": bool(causal.zero_disturbance_optimal),
+                "affected_count": len(sel_res.affected_uids),
+                "latency_ms": round(elapsed_ms, 3),
+            }
         )
-        n_seed = min(s, len(scope_res.affected_uids))
-        n_clos = len(scope_res.affected_uids) - n_seed
-        eval_desc = "当前配置值" if s == 5 else ("种子覆盖较小，闭包扩展占比较高" if s < 5 else "种子覆盖较大，闭包扩展空间较小")
-        print(f"{s:>8} | {n_seed:>12} | {n_clos:>12} | {len(scope_res.affected_uids):>14} | {eval_desc}")
+        print(
+            f"{ev.event_id:>12} | {t_e:>9.2f} | {n_unfrozen:>7} | {n_cand:>7} | "
+            f"{comp_ratio*100:>7.1f}% | {str(causal.zero_disturbance_optimal):>10} | "
+            f"{len(sel_res.affected_uids):>9} | {elapsed_ms:>9.3f}"
+        )
 
-    # 3. 结构诊断结论；不得将本脚本包装成性能标定或 Pareto 证据。
-    print("\n" + "=" * 80)
-    print("【受影响域结构诊断结果】")
-    print("  1. 当前配置为 K_scope=8、K_seed=5、ΔK=4；本脚本只验证选择器作用域规模、占比与计算延迟；")
-    print("  2. 本脚本不生成调度候选、不运行 Actor/基线，也不提供 Cmax、改善率或 Pareto 最优性证据；")
-    print("  3. 正式参数敏感性仍须在固定 Manifest、冻结检查点和多场景/多种子协议下重新执行。")
-    print("=" * 80)
+    print("\n" + "=" * 85)
+    print("【确定性选域结构诊断结果】")
+    print(f"  1. 当前主选域模式: {DEFAULT_SCOPE_MODE} ({SCOPE_SELECTOR_VERSION})")
+    print("  2. 本脚本只验证因果缩减规模、零扰动判定与延迟，不替代冻结检查点下的正式测试集评测。")
+    print("=" * 85)
 
     out_dir = os.path.join(_PROJECT_ROOT, "result", "参数标定")
     os.makedirs(out_dir, exist_ok=True)
-    out_file = os.path.join(out_dir, "标定结果_受影响域规模上限K_scope与初始子集规模K_seed.json")
+    out_file = os.path.join(out_dir, "标定结果_确定性受影响域界定诊断.json")
     with open(out_file, "w", encoding="utf-8") as f:
-        json.dump({
-            "target": "ScopeSelector Parameters",
-            "configured_k_scope": 8,
-            "configured_k_seed": 5,
-            "configured_delta_k": 4,
-            "experimental_evidence": scan_results,
-            "status": "STRUCTURAL_DIAGNOSTIC_ONLY",
-            "configured_values": {"k_scope": 8, "k_seed": 5, "delta_k": 4},
-            "performance_sensitivity_completed": False,
-            "limitations": "No schedule candidate or policy was evaluated; makespan and improvement are intentionally null.",
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
-        }, f, indent=2, ensure_ascii=False)
+        json.dump(
+            {
+                "target": "Deterministic Load-Balance Affected-Domain Selection",
+                "scope_mode": DEFAULT_SCOPE_MODE,
+                "scope_selector_version": SCOPE_SELECTOR_VERSION,
+                "event_diagnostics": event_diagnostics,
+                "status": "STRUCTURAL_DIAGNOSTIC_ONLY",
+                "performance_sensitivity_completed": False,
+                "limitations": "Structural verification on scenario_val_000 only; full policy performance requires formal multi-seed evaluation.",
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
 
     print(f"标定数据已完整记录至: {out_file}\n")
-    return {"ok": True, "status": "STRUCTURAL_DIAGNOSTIC_ONLY", "k_scope": 8, "k_seed": 5}
+    return {
+        "ok": True,
+        "status": "STRUCTURAL_DIAGNOSTIC_ONLY",
+        "scope_mode": DEFAULT_SCOPE_MODE,
+        "scope_selector_version": SCOPE_SELECTOR_VERSION,
+    }
 
 
 if __name__ == "__main__":

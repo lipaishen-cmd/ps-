@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import statistics
+from typing import Sequence
 
 import numpy as np
 from scipy import stats
@@ -55,11 +56,12 @@ def compare_main(panel: list[dict], alpha: float = .05):
     return comparisons
 
 
-def friedman_nemenyi(panel: list[dict], alpha: float = .05):
-    if len(panel) != 36 or any(r.get(method) is None for r in panel for method in METHODS):
+def friedman_nemenyi(panel: list[dict], alpha: float = .05, methods: Sequence[str] = METHODS):
+    methods = tuple(methods)
+    if len(panel) != 36 or any(r.get(method) is None for r in panel for method in methods):
         raise ValueError("Friedman requires complete 36-by-method panel")
-    matrix = np.asarray([[r[method] for method in METHODS] for r in panel], dtype=float)
-    if matrix.shape != (36, len(METHODS)) or not np.all(np.isfinite(matrix)):
+    matrix = np.asarray([[r[method] for method in methods] for r in panel], dtype=float)
+    if matrix.shape != (36, len(methods)) or not np.all(np.isfinite(matrix)):
         raise ValueError("Invalid Friedman panel")
     ranks = np.asarray([stats.rankdata(row, method="average") for row in matrix])
     mean_ranks = ranks.mean(axis=0)
@@ -70,7 +72,7 @@ def friedman_nemenyi(panel: list[dict], alpha: float = .05):
         statistic, p_value = float(test.statistic), float(test.pvalue)
     if not math.isfinite(p_value):
         raise ValueError("Non-finite Friedman p")
-    k, n = len(METHODS), 36
+    k, n = len(methods), 36
     q = float(stats.studentized_range.ppf(1 - alpha, k, np.inf) / math.sqrt(2))
     cd = q * math.sqrt(k * (k + 1) / (6 * n))
     return ({"scenarios": n, "methods": k, "statistic": statistic,
@@ -78,7 +80,7 @@ def friedman_nemenyi(panel: list[dict], alpha: float = .05):
              "nemenyi_q": q, "critical_difference": cd,
              "reject_omnibus": p_value < alpha},
             [{"method_id": method, "average_rank": float(rank)}
-             for method, rank in zip(METHODS, mean_ranks)])
+             for method, rank in zip(methods, mean_ranks)])
 
 
 def stage_descriptives(panel: list[dict]):

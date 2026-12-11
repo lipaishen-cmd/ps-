@@ -1,4 +1,4 @@
-"""Public model exports for the only C2 architecture ablation."""
+"""Public model exports for the only single-Actor architecture ablation."""
 
 import sys
 from pathlib import Path

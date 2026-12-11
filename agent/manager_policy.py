@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from template_encoding import TEMPLATE_FEATURE_DIM, encode_templates
 
@@ -25,9 +24,10 @@ class ManagerPolicy(nn.Module):
         d_hidden: int = 64,
     ):
         super().__init__()
-        # 双塔投影结构：消除 96 维上下文对 5 维模板特征的过度稀释
+        # 双塔投影结构：并对模板直方图分支施加 LayerNorm，防止大订单计数绝对值饱和 Tanh
         self.ctx_proj = nn.Linear(d_g + d_order, d_hidden)
         self.tpl_proj = nn.Linear(d_template, d_hidden)
+        self.tpl_ln = nn.LayerNorm(d_hidden)
         self.tpl_node_proj = nn.Linear(d_template_node, d_hidden)
         self.head = nn.Sequential(
             nn.Tanh(),
@@ -75,10 +75,14 @@ class ManagerPolicy(nn.Module):
             )
         tpl_feats = self.extract_template_features(templates, order_W, device)
 
-        # 双塔隐空间投影：上下文与候选模板各占 50% 权重
+        # 双塔隐空间投影：上下文与候选模板保持尺度均衡
+        if g.ndim == 1:
+            g = g.unsqueeze(0)
+        if h_order.ndim == 1:
+            h_order = h_order.unsqueeze(0)
         ctx = torch.cat([g, h_order], dim=-1) # [1, d_g + d_order]
         ctx_emb = self.ctx_proj(ctx).expand(n_templates, -1) # [N_t, d_hidden]
-        tpl_emb = self.tpl_proj(tpl_feats) + self.tpl_node_proj(h_templates)
+        tpl_emb = self.tpl_ln(self.tpl_proj(tpl_feats)) + self.tpl_node_proj(h_templates)
 
         raw_logits = self.head(ctx_emb + tpl_emb).squeeze(-1) # [N_templates]
 
@@ -88,7 +92,14 @@ class ManagerPolicy(nn.Module):
             dtype=torch.bool,
             device=device,
         )
-        masked_logits = torch.where(mask_tensor, raw_logits, torch.tensor(-1e9, device=device))
+        if not bool(mask_tensor.any().item()):
+            raise ValueError("ManagerPolicy received an all-zero template mask (no feasible templates).")
+        neg_inf = -1e4 if raw_logits.dtype == torch.float16 else -1e9
+        masked_logits = torch.where(
+            mask_tensor,
+            raw_logits,
+            torch.tensor(neg_inf, dtype=raw_logits.dtype, device=device),
+        )
 
         dist = torch.distributions.Categorical(logits=masked_logits)
         return dist, masked_logits

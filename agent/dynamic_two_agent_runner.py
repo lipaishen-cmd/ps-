@@ -14,8 +14,8 @@ import copy
 import os
 import sys
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENVIRONMENT_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", "environment"))
@@ -26,7 +26,7 @@ for _p in (_THIS_DIR, _ENVIRONMENT_DIR, _ROOT_DIR):
 
 import torch  # noqa: E402
 
-from data_models import Batch, DynamicInsertEvent, Order, Solution  # noqa: E402
+from data_models import Batch, Order, Solution  # noqa: E402
 from decoder import decode_machine  # noqa: E402
 from dynamic_event_manager import (  # noqa: E402
     DynamicEventManager,
@@ -37,8 +37,11 @@ from manager_policy import ManagerPolicy  # noqa: E402
 from worker_policy import WorkerPolicy  # noqa: E402
 from batch_hgnn import PCBBatchHGNN  # noqa: E402
 from critics import SharedValueCritic  # noqa: E402
-from partition_template_generator import generate_partition_templates  # noqa: E402
-from time_model import processing_time, setup_time  # noqa: E402
+from partition_template_generator import (  # noqa: E402
+    DEFAULT_TEMPLATE_MODE,
+    VALID_TEMPLATE_MODES,
+    generate_partition_templates,
+)
 from reward import compute_macro_event_reward, compute_micro_step_reward  # noqa: E402
 
 
@@ -75,10 +78,10 @@ class DynamicDecision:
     effective_k_scope: int = 8
     expansion_count: int = 0
     scope_ratio: float = 0.0
-
-    @property
-    def final_solution(self) -> Optional[Solution]:
-        return self.candidate_solution if self.candidate_solution is not None else self.actor_candidate_solution
+    scope_mode: str = "causal_physics"
+    lower_bound_cmax: float = 0.0
+    zero_disturbance_optimal: bool = False
+    causal_candidate_count: int = 0
 
     @property
     def trainable(self) -> bool:
@@ -96,18 +99,6 @@ class DynamicDecision:
             float(self.actor_candidate_solution.makespan) if self.actor_candidate_solution is not None else None
         )
 
-    @property
-    def raw_actor_makespan(self) -> Optional[float]:
-        return self.actor_cmax
-
-    @property
-    def delivered_makespan(self) -> Optional[float]:
-        return self.actor_cmax
-
-    @property
-    def adopted_source(self) -> str:
-        return "actor" if self.committed else "none"
-
 
 class DynamicTwoAgentRunner:
     """在线动态事件运行器；两个 Actor 决策，EventManager 执行确定性约束验证。"""
@@ -121,9 +112,14 @@ class DynamicTwoAgentRunner:
         value_critic: Optional[SharedValueCritic] = None,
         device: torch.device = torch.device("cpu"),
         max_templates: int = 16,
-        reward_mode: str = "autonomous_incremental",
+        reward_mode: str = "scaled_relative",
         reward_scale: float = 10.0,
+        template_mode: str = DEFAULT_TEMPLATE_MODE,
     ):
+        if template_mode not in VALID_TEMPLATE_MODES:
+            raise ValueError(
+                f"Unknown template_mode {template_mode!r}; expected one of {VALID_TEMPLATE_MODES}."
+            )
         self.manager = manager
         self.hgnn = hgnn.to(device)
         self.manager_policy = manager_policy.to(device)
@@ -133,6 +129,7 @@ class DynamicTwoAgentRunner:
         self.max_templates = max_templates
         self.reward_mode = reward_mode
         self.reward_scale = max(1e-6, float(reward_scale))
+        self.template_mode = str(template_mode)
 
     def _compute_event_reward(
         self,
@@ -162,36 +159,12 @@ class DynamicTwoAgentRunner:
     def _priority_rank(order: Order) -> int:
         return {"高": 0, "中": 1, "普通": 2}.get(order.priority, 9)
 
-    def _score_slots_by_target_completion(
-        self,
-        solution: Solution,
-        batch: Batch,
-        valid_slots: List[Tuple[str, int]],
-        context: DynamicRescheduleContext,
-    ) -> Dict[Tuple[str, int], float]:
-        """无副作用试插每个合法槽位，返回目标机台的预测完工时刻。"""
-        scores: Dict[Tuple[str, int], float] = {}
-        for mid, pos in valid_slots:
-            probe = solution.copy()
-            probe_batch = copy.deepcopy(batch)
-            probe_batch.machine_id = mid
-            probe.machine_queues[mid].insert_at(pos, probe_batch)
-            scores[(mid, pos)] = float(
-                decode_machine(
-                    queue=probe.machine_queues[mid],
-                    orders_dict=context.orders,
-                    machine=self.manager.machines_dict[mid],
-                    event_time=context.event_time,
-                    frozen_uids=context.frozen_uids,
-                )
-            )
-        return scores
-
     def _build_graph_context(
         self,
         context: DynamicRescheduleContext,
         current_order: Order,
         solution_override: Optional[Solution] = None,
+        pending_order_ids: Optional[Iterable[str]] = None,
     ) -> Tuple[PCBGraphBuilder, int, torch.Tensor, torch.Tensor, torch.Tensor, Dict[Tuple[int, ...], int], Any]:
         graph_solution = solution_override if solution_override is not None else context.base_solution
         # 事件订单进入已知订单表后重建索引，避免沿用静态实例的过期图节点。
@@ -219,9 +192,12 @@ class DynamicTwoAgentRunner:
             current_frontier_idx=frontier_idx,
             candidate_templates=list(mask),
             template_mask=mask,
-            event_id=str(getattr(context, "event_id", "dynamic")),
+            event_id=str(getattr(getattr(context, "event", None), "event_id", "dynamic")),
             event_time=float(getattr(context, "event_time", 0.0)),
             scope_ratio=float(getattr(context, "scope_ratio", 0.0)),
+            stage="split",
+            pending_order_ids=pending_order_ids,
+            frozen_uids=context.frozen_uids,
         )
         with torch.no_grad():
             embeddings, global_embedding = self.hgnn(graph)
@@ -234,6 +210,7 @@ class DynamicTwoAgentRunner:
             order,
             max_templates=self.max_templates,
             machines=self.manager.machines_dict,
+            mode=self.template_mode,
         )
         available_caps = [
             self.manager.machines_dict[mid].spindles
@@ -257,19 +234,21 @@ class DynamicTwoAgentRunner:
         valid_templates = [template for template in templates if mask[template] == 1]
         if not valid_templates:
             raise RuntimeError(f"订单 {order.order_id} 没有可行动作模板。")
-        dist, _ = self.manager_policy(
-            g=g,
-            h_order=h_order,
-            h_templates=h_templates,
-            templates=templates,
-            template_mask=mask,
-            order_W=order.W,
-            order=order,
-            context=context,
-        )
-        action_idx = torch.argmax(dist.probs) if deterministic else dist.sample()
+        with torch.no_grad():
+            dist, _ = self.manager_policy(
+                g=g,
+                h_order=h_order,
+                h_templates=h_templates,
+                templates=templates,
+                template_mask=mask,
+                order_W=order.W,
+                order=order,
+                context=context,
+            )
+            action_idx = torch.argmax(dist.probs) if deterministic else dist.sample()
+            log_prob = dist.log_prob(action_idx)
         template = templates[action_idx.item()]
-        return template, action_idx.item(), dist.log_prob(action_idx)
+        return template, action_idx.item(), log_prob
 
     def _repartitionable_orders(
         self,
@@ -310,18 +289,21 @@ class DynamicTwoAgentRunner:
         solution: Solution,
         deterministic: bool,
         option_index: int,
+        pending_order_ids: Optional[Iterable[str]] = None,
     ) -> Tuple[Tuple[int, ...], dict, PCBGraphBuilder, int]:
         builder, frontier_idx, g, h_order, h_templates, mask, graph = self._build_graph_context(
             context,
             order,
             solution_override=solution,
+            pending_order_ids=pending_order_ids,
         )
         template, action_idx, log_prob = self._select_manager_action(
             g, h_order, h_templates, order, mask, deterministic, context=context
         )
         value = None
         if self.value_critic is not None:
-            value = self.value_critic(g, h_order).detach().cpu()
+            with torch.no_grad():
+                value = self.value_critic(g, h_order).detach().cpu()
         stored_mask = (
             self.manager_policy.get_last_joint_mask_dict()
             if hasattr(self.manager_policy, "get_last_joint_mask_dict")
@@ -352,6 +334,7 @@ class DynamicTwoAgentRunner:
         frontier_idx: int,
         selected_templates: Dict[str, Tuple[int, ...]],
         deterministic: bool,
+        tail_pending_order_ids: Sequence[str] = (),
     ) -> Tuple[List[Tuple[str, int]], List[float], List[dict], List[str]]:
         errors: List[str] = []
         worker_actions: List[Tuple[str, int]] = []
@@ -376,6 +359,9 @@ class DynamicTwoAgentRunner:
                 )
             curr_cands, curr_mask, curr_tpl = templates_cache[curr_order_id]
 
+            pending_oids = {
+                b.order_id for b in tx.sub_batches[sub_idx + 1:]
+            } | set(tail_pending_order_ids)
             graph = builder.build_graph(
                 solution=tx.snapshot,
                 current_frontier_idx=curr_order_idx,
@@ -384,11 +370,14 @@ class DynamicTwoAgentRunner:
                 candidate_templates=curr_cands,
                 template_mask=curr_mask,
                 selected_template=curr_tpl,
-                event_id=str(getattr(context, "event_id", "dynamic")),
+                event_id=str(getattr(getattr(context, "event", None), "event_id", "dynamic")),
                 event_time=float(getattr(context, "event_time", 0.0)),
                 scope_ratio=float(getattr(context, "scope_ratio", 0.0)),
+                stage="placement",
+                pending_order_ids=pending_oids,
+                frozen_uids=context.frozen_uids,
             )
-            with torch.inference_mode():
+            with torch.no_grad():
                 embeddings, global_embedding = self.hgnn(graph)
             h_batch = embeddings["subbatch"][sub_idx: sub_idx + 1]
             h_order = embeddings["order"][curr_order_idx: curr_order_idx + 1]
@@ -426,11 +415,13 @@ class DynamicTwoAgentRunner:
                     tx.snapshot, curr_b, valid_slots, context
                 )
             try:
-                dist, _ = self.worker_policy(**worker_kwargs)
+                with torch.no_grad():
+                    dist, _ = self.worker_policy(**worker_kwargs)
+                    action_idx = torch.argmax(dist.probs) if deterministic else dist.sample()
+                    action_lp = dist.log_prob(action_idx)
             except Exception as exc:
                 errors.append(f"Worker 决策执行异常: {exc}")
                 return worker_actions, worker_log_probs, worker_records, errors
-            action_idx = torch.argmax(dist.probs) if deterministic else dist.sample()
             chosen_slot = all_slot_keys[action_idx.item()]
             mean_c_before = sum(c_before_machines.values()) / max(1, len(c_before_machines))
             if not tx.step_assign(chosen_slot[0], chosen_slot[1]):
@@ -455,10 +446,11 @@ class DynamicTwoAgentRunner:
                 current_actor_makespan=curr_makespan,
             )
             worker_actions.append(chosen_slot)
-            worker_log_probs.append(float(dist.log_prob(action_idx).item()))
+            worker_log_probs.append(float(action_lp.item()))
             value = None
             if self.value_critic is not None:
-                value = self.value_critic(global_embedding, h_order, h_batch).detach().cpu()
+                with torch.no_grad():
+                    value = self.value_critic(global_embedding, h_order, h_batch).detach().cpu()
             worker_records.append(
                 {
                     "order_id": curr_order_id,
@@ -472,7 +464,7 @@ class DynamicTwoAgentRunner:
                     "slot_keys": list(all_slot_keys),
                     "valid_slots": list(valid_slots),
                     "action_idx": action_idx.item(),
-                    "log_prob": dist.log_prob(action_idx).detach().cpu(),
+                    "log_prob": action_lp.detach().cpu(),
                     "value": value,
                     "load_penalty": float(max(0.0, delta_c_machine)),
                     "delta_c_machine": float(delta_c_machine),
@@ -499,15 +491,26 @@ class DynamicTwoAgentRunner:
         last_builder: Optional[PCBGraphBuilder] = None
         last_frontier_idx = 0
 
-        for option_index, order in enumerate(self._repartitionable_orders(context, new_order)):
+        repart_orders = self._repartitionable_orders(context, new_order)
+        repart_ids = {o.order_id for o in repart_orders}
+        fixed_tail_order_ids = [
+            b.order_id
+            for b in tx.original_movable_batches.values()
+            if b.order_id not in repart_ids
+        ]
+
+        for option_index, order in enumerate(repart_orders):
+            pending_for_split = [o.order_id for o in repart_orders[option_index + 1:]] + fixed_tail_order_ids
             template, manager_record, builder, frontier_idx = self._select_split_option(
-                context, order, tx.snapshot, deterministic, option_index
+                context, order, tx.snapshot, deterministic, option_index,
+                pending_order_ids=pending_for_split,
             )
             plan[order.order_id] = template
             tx.append_partition_option(order, template)
             option_start = len(worker_records)
             opt_actions, opt_log_probs, opt_records, opt_errors = self._place_pending_batches(
-                context, tx, builder, frontier_idx, plan, deterministic
+                context, tx, builder, frontier_idx, plan, deterministic,
+                tail_pending_order_ids=pending_for_split,
             )
             actions.extend(opt_actions)
             log_probs.extend(opt_log_probs)
@@ -533,10 +536,12 @@ class DynamicTwoAgentRunner:
         if tail_count > 0:
             if last_builder is None:
                 last_builder, last_frontier_idx, *_ = self._build_graph_context(
-                    context, new_order, solution_override=tx.snapshot
+                    context, new_order, solution_override=tx.snapshot,
+                    pending_order_ids=[b.order_id for b in tx.sub_batches[tx.current_batch_idx:]],
                 )
             tail_actions, tail_log_probs, tail_records, tail_errors = self._place_pending_batches(
-                context, tx, last_builder, last_frontier_idx, plan, deterministic
+                context, tx, last_builder, last_frontier_idx, plan, deterministic,
+                tail_pending_order_ids=(),
             )
             actions.extend(tail_actions)
             log_probs.extend(tail_log_probs)
@@ -584,14 +589,20 @@ class DynamicTwoAgentRunner:
         )
 
         # 动态插单事件：由 SplitPolicy (Agent1) 和 PlacementPolicy (Agent2) 联合自主决策
-        # 严格接入参数规范 1.7 节与动态建模文档算法 1 第 7 步的确定性扩域循环 (ΔK=4)
-        from scope_selector import select_affected_domain
+        from scope_selector import DEFAULT_SCOPE_MODE
 
         order = context.event.order
-        initial_k = context.k_scope
-        curr_k = context.k_scope
-        expansion_count = 0
         curr_ctx = context
+        decision.scope_mode = getattr(curr_ctx, "scope_mode", DEFAULT_SCOPE_MODE)
+        decision.lower_bound_cmax = float(getattr(curr_ctx, "lower_bound_cmax", 0.0))
+        decision.zero_disturbance_optimal = bool(getattr(curr_ctx, "zero_disturbance_optimal", False))
+        decision.causal_candidate_count = len(getattr(curr_ctx, "causal_candidate_uids", ()))
+        decision.affected_uids = list(curr_ctx.affected_uids)
+        decision.scope_ratio = float(getattr(curr_ctx, "scope_ratio", 0.0))
+
+        initial_k = curr_ctx.k_scope
+        curr_k = curr_ctx.k_scope
+        expansion_count = 0
         total_unfrozen = len([
             b for q in curr_ctx.base_solution.machine_queues.values()
             for b in q.batches if b.u_id not in curr_ctx.frozen_uids
@@ -612,20 +623,24 @@ class DynamicTwoAgentRunner:
                 ) = self._run_sequential_options(curr_ctx, order, deterministic)
                 decision.partition_plan = dict(partition_plan)
                 decision.manager_records = manager_records
-                new_record = next(record for record in manager_records if record["order_id"] == order.order_id)
-                decision.template = partition_plan[order.order_id]
-                decision.manager_action_idx = new_record["action_idx"]
-                decision.manager_log_prob = float(new_record["log_prob"].item())
-                decision.manager_g = new_record["g"]
-                decision.manager_h_order = new_record["h_order"]
-                decision.manager_templates = new_record["templates"]
-                decision.manager_mask = new_record["mask"]
-                decision.manager_value = new_record["value"]
                 decision.worker_actions = actions
                 decision.worker_log_probs = worker_log_probs
                 decision.worker_records = worker_records
                 decision.chronological_records = chronological_records
                 decision.errors.extend(worker_errors)
+                new_record = next(
+                    (record for record in manager_records if record["order_id"] == order.order_id),
+                    None,
+                )
+                if new_record is not None:
+                    decision.template = partition_plan.get(order.order_id)
+                    decision.manager_action_idx = new_record["action_idx"]
+                    decision.manager_log_prob = float(new_record["log_prob"].item())
+                    decision.manager_g = new_record["g"]
+                    decision.manager_h_order = new_record["h_order"]
+                    decision.manager_templates = new_record["templates"]
+                    decision.manager_mask = new_record["mask"]
+                    decision.manager_value = new_record["value"]
             except Exception as exc:
                 decision.errors.append(f"两个 Actor 自主生成候选解失败: {exc}")
                 candidate = None
@@ -641,50 +656,21 @@ class DynamicTwoAgentRunner:
                     decision.cmax_after = float(committed.makespan)
                     decision.affected_uids = list(curr_ctx.affected_uids)
                     decision.reward = self._compute_event_reward(committed, curr_ctx)
-                    decision.initial_k_scope = initial_k if initial_k < 900000 else len(curr_ctx.affected_uids)
-                    decision.effective_k_scope = curr_k if curr_k < 900000 else len(curr_ctx.affected_uids)
+                    decision.scope_mode = getattr(curr_ctx, "scope_mode", "causal_physics")
+                    decision.lower_bound_cmax = float(getattr(curr_ctx, "lower_bound_cmax", 0.0))
+                    decision.zero_disturbance_optimal = bool(getattr(curr_ctx, "zero_disturbance_optimal", False))
+                    decision.causal_candidate_count = len(getattr(curr_ctx, "causal_candidate_uids", ()))
+                    decision.initial_k_scope = len(curr_ctx.affected_uids)
+                    decision.effective_k_scope = len(curr_ctx.affected_uids)
                     decision.expansion_count = expansion_count
                     decision.scope_ratio = getattr(curr_ctx, "scope_ratio", 0.0)
                     decision.response_time_seconds = time.perf_counter() - start_event_t
                     return decision
                 decision.errors.extend(errors)
+            break
 
-            # 若当前受影响域无合法插槽或校验未通过，按 ΔK 扩大受影响域并重建图与动作集重试
-            # 严格依据参数规范 1.1 节：作用域下界或非正扩张步长均禁用自动扩域。
-            if initial_k == 0 or getattr(self.manager, "delta_k", 0) <= 0 or curr_k >= total_unfrozen:
-                break
-            expansion_count += 1
-            curr_k = min(total_unfrozen, curr_k + self.manager.delta_k)
-            new_ord_objs = [curr_ctx.orders[oid] for oid in curr_ctx.new_order_ids if oid in curr_ctx.orders]
-            scope_res = select_affected_domain(
-                solution=curr_ctx.base_solution,
-                event_time=curr_ctx.event_time,
-                frozen_uids=curr_ctx.frozen_uids,
-                new_orders=new_ord_objs,
-                orders_dict=curr_ctx.orders,
-                machines_dict=self.manager.machines_dict,
-                k_scope=curr_k,
-                k_seed=curr_ctx.k_seed,
-                enable_adjacency_closure=getattr(self.manager, "enable_adjacency_closure", True),
-            )
-            curr_ctx = DynamicRescheduleContext(
-                event=curr_ctx.event,
-                event_time=curr_ctx.event_time,
-                base_solution=curr_ctx.base_solution,
-                orders=curr_ctx.orders,
-                freeze=curr_ctx.freeze,
-                new_order_ids=curr_ctx.new_order_ids,
-                k_scope=curr_k,
-                k_seed=curr_ctx.k_seed,
-                affected_uids=scope_res.affected_uids,
-                stable_uids=scope_res.stable_uids,
-                stable_signature=scope_res.stable_signature,
-                scope_ratio=scope_res.scope_ratio,
-            )
-            self.manager.active_context = curr_ctx
-
-        decision.initial_k_scope = initial_k if initial_k < 900000 else len(curr_ctx.affected_uids)
-        decision.effective_k_scope = curr_k if curr_k < 900000 else len(curr_ctx.affected_uids)
+        decision.initial_k_scope = len(curr_ctx.affected_uids)
+        decision.effective_k_scope = len(curr_ctx.affected_uids)
         decision.expansion_count = expansion_count
         decision.affected_uids = list(curr_ctx.affected_uids)
         decision.scope_ratio = getattr(curr_ctx, "scope_ratio", 0.0)

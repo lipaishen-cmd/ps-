@@ -3,6 +3,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import random
 import shutil
 import time
@@ -18,6 +19,7 @@ from .trainer import ExternalTrainer, Config
 from dynamic_validator import load_dynamic_orders_and_events
 from dynamic_event_manager import DynamicEventManager
 from dynamic_two_agent_runner import DynamicTwoAgentRunner
+from scope_selector import DEFAULT_SCOPE_MODE
 
 PROTECTED=('agent/dynamic_event_manager.py','agent/scope_selector.py',
            'environment/decoder.py','agent/atomic_transaction.py','agent/reward.py',
@@ -64,7 +66,7 @@ def scenarios(split,stage):
 def manager_for(path,max_events=None):
     orders,events=load_dynamic_orders_and_events(str(path),'Sheet1')
     if max_events is not None: events=events[:max_events]
-    return DynamicEventManager('Pool_D',orders,events,instance_name='Sheet1',formal_mode=True)
+    return DynamicEventManager('Pool_D',orders,events,instance_name='Sheet1',formal_mode=True,scope_mode=DEFAULT_SCOPE_MODE)
 def seed_all(seed):
     import numpy as np
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
@@ -88,7 +90,8 @@ def train_episode(trainer,path,max_events=None,clear_buffer=True):
             for key in extra: extra[key]+=report[key]
             runner=DynamicTwoAgentRunner(manager,trainer.hgnn,trainer.manager_policy,
                 trainer.worker_policy,trainer.shared_critic,device=trainer.device,
-                reward_mode=trainer.reward_mode,reward_scale=10.)
+                reward_mode=trainer.reward_mode,reward_scale=trainer.reward_scale,
+                template_mode=trainer.template_mode)
             with torch.no_grad(): d=runner.run_next_event(deterministic=False)
             decisions.append(d)
             if not d.committed:
@@ -117,6 +120,17 @@ def evaluate(trainer,paths,seed,split,stage,max_events=None):
 def score(rows):
     ok=[r['final_cmax'] for r in rows if r['completed']]
     return (len(ok),-sum(ok)/len(ok) if ok else -float('inf'),-max(ok) if ok else -float('inf'))
+def serialize_score(s):
+    if s is None or s[0]<=0 or not (math.isfinite(s[1]) and math.isfinite(s[2])):
+        return None
+    return [int(s[0]),float(s[1]),float(s[2])]
+def parse_saved_score(raw):
+    if not raw or len(raw)<2 or raw[0]<=0:
+        return None
+    vals=(int(raw[0]),float(raw[1]),float(raw[1]) if len(raw)==2 else float(raw[2]))
+    return vals if (math.isfinite(vals[1]) and math.isfinite(vals[2])) else None
+def write_manifest(path,meta):
+    path.write_text(json.dumps(meta,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
 def write_csv(path,rows):
     if not rows: return
     fields=sorted(set().union(*(r.keys() for r in rows)))
@@ -146,7 +160,7 @@ def main(argv=None):
     p.add_argument('--validate-every',type=int,default=10)
     args=p.parse_args(argv)
     if args.formal:
-        p.error('Formal paper-comparison release is not certified: see fidelity.json and README. '
+        p.error('Formal paper-comparison release is not certified. '
                 'These runnable PCB adaptations must not be presented as exact paper reproductions.')
     if args.episodes<1 or args.validate_every<1: p.error('positive episode/validation budget required')
     if args.resume and args.fresh_start: p.error('--resume and --fresh-start cannot be used together')
@@ -168,8 +182,10 @@ def main(argv=None):
             shutil.rmtree(args.output/'tensorboard',ignore_errors=True)
         args.output.mkdir(parents=True,exist_ok=args.fresh_start)
         trainer,old=ExternalTrainer.load(ckpt,device=args.device)
-        if trainer.method!=args.method or old['shared_files']!=hashes or old['dataset']!=pointer:
-            raise ValueError('Method/environment/dataset checkpoint mismatch')
+        if trainer.method != args.method or old['dataset'] != pointer:
+            raise ValueError('Method/dataset checkpoint mismatch')
+        if old.get('scope_mode', trainer.scope_mode) != trainer.scope_mode or old.get('template_mode', trainer.template_mode) != trainer.template_mode:
+            raise ValueError('Scope/template mode checkpoint mismatch')
         if old.get('mode')=='smoke': raise ValueError('Smoke checkpoint cannot enter full evaluation')
         if old['stage']!=args.stage: raise ValueError('Checkpoint stage mismatch')
         if old['seed']!=args.seed: raise ValueError('Checkpoint seed mismatch')
@@ -178,9 +194,10 @@ def main(argv=None):
         meta=dict(method=args.method,method_id=trainer.method_id,config=asdict(trainer.config),
                   device=str(trainer.device),seed=args.seed,stage=args.stage,split=args.split,
                   protocol='external-pcb-adaptation-v1',shared_files=hashes,dataset=pointer,
+                  scope_mode=trainer.scope_mode,template_mode=trainer.template_mode,
                   mode='evaluate',checkpoint=str(ckpt),
                   paper_boundary_statement=PAPER_BOUNDARY_STATEMENT)
-        (args.output/'manifest.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
+        write_manifest(args.output/'manifest.json',meta)
         write_csv(args.output/'results.csv',rows)
         if hashes!=fingerprint(): raise RuntimeError('Shared environment changed during evaluation')
         print(json.dumps({'method':trainer.method_id,'split':args.split,'stage':args.stage,'seed':args.seed,
@@ -209,24 +226,23 @@ def main(argv=None):
             shutil.rmtree(args.output/'tensorboard',ignore_errors=True)
             shutil.rmtree(args.output/'tensorboard_sync',ignore_errors=True)
     if resumed_ok:
-        if trainer.method!=args.method or old['shared_files']!=hashes or old['dataset']!=pointer:
-            raise ValueError('Method/environment/dataset checkpoint mismatch on resume')
+        if trainer.method != args.method or old['dataset'] != pointer:
+            raise ValueError('Method/dataset checkpoint mismatch on resume')
+        if old.get('scope_mode', trainer.scope_mode) != trainer.scope_mode or old.get('template_mode', trainer.template_mode) != trainer.template_mode:
+            raise ValueError('Scope/template mode checkpoint mismatch on resume')
         if old.get('mode')!='train': raise ValueError('Only train checkpoints can be resumed')
         if old['stage']!=args.stage or old['seed']!=args.seed:
             raise ValueError('Resume stage/seed mismatch')
         if old.get('budget_mode','episodes')!=args.budget_mode:
             raise ValueError('Resume budget-mode mismatch')
         config=trainer.config
+        eff_episodes,eff_val_every,sim_mult=resolve_budget(
+            args.method,args.mode,args.episodes,args.validate_every,args.budget_mode,config)
         start_ep=int(old.get('completed_episodes',0))
         if eff_episodes<start_ep:
             raise ValueError('Resume target episodes smaller than already completed episodes')
         cum_sims=int(old.get('cumulative_env_simulations',0))
-        raw_best=old.get('best_score')
-        if raw_best is not None:
-            b=tuple(raw_best)
-            best=(b[0],b[1],b[1]) if len(b)==2 else b
-        else:
-            best=None
+        best=parse_saved_score(old.get('best_score'))
         logs=[r for r in read_csv_rows(args.output/'train.csv') if int(r['episode'])<start_ep]
     else:
         if args.checkpoint and not auto_resume:
@@ -246,19 +262,21 @@ def main(argv=None):
     meta=dict(method=args.method,method_id=trainer.method_id,config=asdict(config),
               device=str(trainer.device),seed=args.seed,
               protocol='external-pcb-adaptation-v1',shared_files=hashes,dataset=pointer,
-              formal_ready=False,stage=args.stage,source_revision='see source_manifest.json',
+              scope_mode=trainer.scope_mode,template_mode=trainer.template_mode,
+              formal_ready=False,stage=args.stage,
               fidelity='Adaptation; not an exact reproduction of published method',
               paper_boundary_statement=PAPER_BOUNDARY_STATEMENT,
               budget_mode=args.budget_mode,requested_episodes=args.episodes,
               effective_episodes=eff_episodes,effective_validate_every=eff_val_every,
               sim_multiplier=sim_mult,completed_episodes=start_ep,
-              cumulative_env_simulations=cum_sims,best_score=list(best) if best is not None else None,
+              cumulative_env_simulations=cum_sims,best_score=serialize_score(best),
+              best_checkpoint_feasible=bool(best is not None and best[0]>0),
               command={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
               parameter_count=sum(p.numel() for p in trainer.model.parameters()),
               run_id=str(args.output.resolve()),
               source_hashes={str(p.relative_to(ROOT)):digest(p) for p in Path(__file__).parent.rglob('*.py')},
               mode=args.mode)
-    (args.output/'manifest.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
+    write_manifest(args.output/'manifest.json',meta)
     smoke=args.mode=='smoke'; max_events=1 if smoke else None
     if smoke: train_paths=train_paths[:1]; val_paths=val_paths[:1]
     tb_dir=args.output/'tensorboard'
@@ -288,10 +306,11 @@ def main(argv=None):
         meta['cumulative_env_simulations']=cum_sims
         if val_rows is not None:
             current=score(val_rows)
-            improved=best is None or current>best
+            improved=current[0]>0 and (best is None or current>best)
             if improved:
                 best=current
-                meta['best_score']=list(best)
+                meta['best_score']=serialize_score(best)
+                meta['best_checkpoint_feasible']=True
                 trainer.save(args.output/'best.pt',meta)
             val_ok=sum(r['completed'] for r in val_rows)
             val_cmax=-current[1] if current[0]>0 else None
@@ -306,7 +325,7 @@ def main(argv=None):
                     writer.add_scalar('Val/Actor_Makespan_Cmax',float(val_cmax),completed_ep)
                 writer.flush()
         trainer.save(args.output/'last.pt',meta)
-        (args.output/'manifest.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
+        write_manifest(args.output/'manifest.json',meta)
         write_csv(args.output/'train.csv',logs)
     try:
         if args.method=='transformer_a3c':
@@ -346,12 +365,19 @@ def main(argv=None):
                       f"loss={loss_s} sims={cum_sims} time={elapsed:.1f}s",flush=True)
                 log_tb_episode(result)
                 logs.append(result)
-                if (ep+1)%eff_val_every==0 or ep==eff_episodes-1:
+                val_stride=max(batch_n,(eff_val_every//batch_n)*batch_n)
+                is_update_ep=((ep+1)%batch_n==0) or (ep==eff_episodes-1)
+                if is_update_ep and ((ep+1)%val_stride==0 or ep==eff_episodes-1):
                     val_rows=evaluate(trainer,val_paths,args.seed,'val',args.stage,max_events)
                     save_progress(ep+1,val_rows)
         if not (args.output/'best.pt').is_file():
             val_rows=evaluate(trainer,val_paths,args.seed,'val',args.stage,max_events)
             save_progress(eff_episodes,val_rows)
+            if not (args.output/'best.pt').is_file():
+                meta['best_score']=None
+                meta['best_checkpoint_feasible']=False
+                trainer.save(args.output/'best.pt',meta)
+                write_manifest(args.output/'manifest.json',meta)
     finally:
         if writer is not None: writer.close()
     restored,_=ExternalTrainer.load(args.output/'best.pt',device=args.device)

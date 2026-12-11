@@ -70,9 +70,9 @@ class SingleActorPolicy(nn.Module):
     """One policy network over typed partition and placement candidates.
 
     A single context projection, candidate projection and scoring head are
-    shared by both decision types.  Missing state components are filled with
-    zeros because the main PlacementPolicy does not consume global/order
-    embeddings and the main SplitPolicy does not consume a current subbatch.
+    shared across both decision types.  Missing state components are filled
+    with zeros because PlacementPolicy does not consume global/order
+    embeddings and SplitPolicy does not consume a current subbatch.
     """
 
     def __init__(self, d_h: int = 32, d_hidden: Optional[int] = None):
@@ -82,9 +82,9 @@ class SingleActorPolicy(nn.Module):
         self.d_hidden = int(d_hidden or matched_hidden_dim(self.d_h))
         self.reference_actor_parameters = reference_dual_actor_parameter_count(self.d_h)
 
-        # state = [g, h_order, h_batch, one_hot(decision_type)]
+        # state = [g, h_order, h_batch, one_hot(split/placement)]
         self.state_projection = nn.Linear(4 * self.d_h + 2, self.d_hidden)
-        # candidate = [template_features, h_slot/h_template, one_hot(decision_type)]
+        # candidate = [template_features, h_slot/h_template, one_hot(split/placement)]
         self.candidate_projection = nn.Linear(TEMPLATE_FEATURE_DIM + self.d_h + 2, self.d_hidden)
         self.scorer = nn.Sequential(
             nn.Tanh(),
@@ -149,6 +149,12 @@ class SingleActorPolicy(nn.Module):
         h_templates: torch.Tensor,
         **kwargs,
     ) -> Tuple[torch.distributions.Categorical, torch.Tensor]:
+        if g.is_inference():
+            g = g.clone()
+        if h_order.is_inference():
+            h_order = h_order.clone()
+        if h_templates.is_inference():
+            h_templates = h_templates.clone()
         device = g.device
         type_code = torch.tensor([[1.0, 0.0]], dtype=g.dtype, device=device)
         zero_batch = torch.zeros((1, self.d_h), dtype=g.dtype, device=device)
@@ -175,6 +181,10 @@ class SingleActorPolicy(nn.Module):
         valid_slots: Sequence[Tuple[str, int]],
         **kwargs,
     ) -> Tuple[torch.distributions.Categorical, torch.Tensor]:
+        if h_batch.is_inference():
+            h_batch = h_batch.clone()
+        if h_slots.is_inference():
+            h_slots = h_slots.clone()
         device = h_batch.device
         type_code = torch.tensor([[0.0, 1.0]], dtype=h_batch.dtype, device=device)
         zero_global = torch.zeros((1, self.d_g), dtype=h_batch.dtype, device=device)

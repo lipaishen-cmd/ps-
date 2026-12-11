@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import os
 import sys
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENVIRONMENT_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", "environment"))
@@ -25,16 +25,16 @@ for _path in (_THIS_DIR, _ENVIRONMENT_DIR, _ROOT_DIR):
 import torch
 from torch_geometric.data import HeteroData
 
-from data_models import Batch, Machine, Order, POOL_D, Solution
+from data_models import Batch, Machine, Order, POOL_D, Solution, TIME_PARAMS
 from eligibility_builder import ALL_MACHINES
-from time_model import TIME_PARAMS, setup_time
-from template_encoding import TEMPLATE_ENCODING_VERSION, TEMPLATE_FEATURE_DIM, encode_template
+from time_model import setup_time
+from template_encoding import TEMPLATE_FEATURE_DIM, encode_template
 
 
 NodeType = str
 EdgeType = Tuple[NodeType, str, NodeType]
 Template = Tuple[int, ...]
-GRAPH_SCHEMA_VERSION = "six-node-20-directed-template10-v20261105"
+GRAPH_SCHEMA_VERSION = "six-node-20-directed-template10-v20261128"
 
 # 物理特征归一化参考常数
 NORM_STACK_COUNT_MAX = 5.0      # 叠板数最大上限 S_max
@@ -43,7 +43,6 @@ NORM_WORKLOAD_HOURS = 100.0     # 工单钻孔工时基准 (分钟归一化)
 NORM_MAX_SPINDLES = 6.0         # 六轴钻机最大主轴数 S_spindle_max
 NORM_SIX_SPINDLE_COUNT = 3.0    # 6轴钻机台数基准 (D1~D3)
 NORM_TWO_SPINDLE_COUNT = 5.0    # 2轴钻机台数基准 (D4~D8)
-NORM_TEMPLATE_LEN_MAX = 10.0    # 模板最大长度 (最大拆分块数)
 NORM_TOTAL_MACHINES_MAX = 10.0  # 全车间总机器台数 (8钻+2背钻)
 
 
@@ -60,6 +59,7 @@ class PCBGraphBuilder:
     SUBBATCH_FEATURE_DIM = 5
     MACHINE_FEATURE_DIM = 10
     SLOT_FEATURE_DIM = 5
+    EVENT_CONTEXT_DIM = 6
 
     # Each forward relation has a named, explicit reverse relation. The names
     # are part of the frozen runtime schema; callers must not infer relation
@@ -153,9 +153,14 @@ class PCBGraphBuilder:
                 sum(self.machines_dict[m].spindles == 6 for m in eligible) / NORM_SIX_SPINDLE_COUNT,
                 sum(self.machines_dict[m].spindles == 2 for m in eligible) / NORM_TWO_SPINDLE_COUNT,
             ])
-        self._static_order_features_base = torch.tensor(
-            base_order_features, dtype=torch.float32, device=self.device
-        )
+        if not self.orders:
+            self._static_order_features_base = torch.empty(
+                (0, 10), dtype=torch.float32, device=self.device
+            )
+        else:
+            self._static_order_features_base = torch.tensor(
+                base_order_features, dtype=torch.float32, device=self.device
+            )
         self._order_indices = torch.arange(len(self.orders), device=self.device)
 
     def _empty_edges(self) -> torch.Tensor:
@@ -174,7 +179,9 @@ class PCBGraphBuilder:
     ) -> None:
         forward, reverse = self.RELATION_PAIRS[name]
         if forward_edges is None and name in self._cached_static_edges:
-            data[forward].edge_index, data[reverse].edge_index = self._cached_static_edges[name]
+            cached_fwd, cached_rev = self._cached_static_edges[name]
+            data[forward].edge_index = cached_fwd.clone()
+            data[reverse].edge_index = cached_rev.clone()
             return
         edge_tensor = self._edge_tensor(forward_edges or ())
         data[forward].edge_index = edge_tensor
@@ -212,6 +219,9 @@ class PCBGraphBuilder:
         event_id: Optional[str] = None,
         event_time: float = 0.0,
         scope_ratio: float = 0.0,
+        stage: Optional[str] = None,
+        pending_order_ids: Optional[Iterable[str]] = None,
+        frozen_uids: Optional[Iterable[int]] = None,
     ) -> HeteroData:
         """Create a fixed-schema graph for one resource-pool decision state.
 
@@ -227,6 +237,13 @@ class PCBGraphBuilder:
         if not 0 <= current_frontier_idx <= len(self.orders):
             raise IndexError(f"Invalid frontier index {current_frontier_idx} for {len(self.orders)} orders.")
 
+        if stage is None:
+            resolved_stage = "placement" if active_sub_batches else "split"
+        else:
+            resolved_stage = str(stage)
+        if resolved_stage not in ("split", "placement"):
+            raise ValueError(f"Unknown graph stage {resolved_stage!r}; expected split/placement.")
+
         data = HeteroData()
         templates = list(candidate_templates or ())
         if len(set(templates)) != len(templates):
@@ -238,11 +255,40 @@ class PCBGraphBuilder:
         current_order = self.orders[current_frontier_idx] if current_frontier_idx < len(self.orders) else None
 
         # Graph-level state is deliberately not a node store.
-        placement_stage = 1.0 if active_sub_batches else 0.0
+        is_split_stage = 1.0 if resolved_stage == "split" else 0.0
+        is_place_stage = 1.0 if resolved_stage == "placement" else 0.0
+        stage_id_val = 0 if resolved_stage == "split" else 1
+        if pending_order_ids is not None:
+            pending_set = set(pending_order_ids)
+            curr_oid = current_order.order_id if current_order is not None else None
+            is_curr = torch.tensor(
+                [[1.0 if o.order_id == curr_oid else 0.0] for o in self.orders],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            is_future = torch.tensor(
+                [[1.0 if (o.order_id in pending_set and o.order_id != curr_oid) else 0.0] for o in self.orders],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            is_past = torch.tensor(
+                [[0.0 if (o.order_id == curr_oid or o.order_id in pending_set) else 1.0] for o in self.orders],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            progress_ratio = float(is_past.sum().item()) / max(1, len(self.orders))
+        else:
+            is_past = (self._order_indices < current_frontier_idx).float().unsqueeze(-1)
+            is_curr = (self._order_indices == current_frontier_idx).float().unsqueeze(-1)
+            is_future = (self._order_indices > current_frontier_idx).float().unsqueeze(-1)
+            progress_ratio = current_frontier_idx / max(1, len(self.orders))
+
+        data.stage_id = torch.tensor([stage_id_val], dtype=torch.long, device=self.device)
         data.event_context = torch.tensor(
             [[1.0 if self.pool_type == POOL_D else 0.0,
-              current_frontier_idx / max(1, len(self.orders)),
-              placement_stage,
+              progress_ratio,
+              is_split_stage,
+              is_place_stage,
               max(0.0, float(event_time)) / self.time_scale,
               float(scope_ratio)]],
             dtype=torch.float32,
@@ -263,7 +309,7 @@ class PCBGraphBuilder:
             total_spindles / 28.0,
             sum(queue_lengths) / max(1.0, 50.0 * len(self.machine_ids)),
             (max(queue_ends) if queue_ends else 0.0) / self.LB_g,
-            current_frontier_idx / max(1, len(self.orders)),
+            progress_ratio,
         ]], dtype=torch.float32, device=self.device)
 
         # order nodes: current/released information only. The four business
@@ -280,7 +326,17 @@ class PCBGraphBuilder:
             device=self.device,
         ).clamp_(0.0, 2.0)
         slack_feature = torch.tensor(
-            [[max(0.0, float(order.due_date or event_time) - float(event_time)) / self.time_scale] for order in self.orders],
+            [
+                [
+                    max(
+                        0.0,
+                        float(order.due_date if order.due_date is not None else event_time)
+                        - float(event_time),
+                    )
+                    / self.time_scale
+                ]
+                for order in self.orders
+            ],
             dtype=torch.float32,
             device=self.device,
         ).clamp_(0.0, 2.0)
@@ -289,9 +345,6 @@ class PCBGraphBuilder:
             dtype=torch.float32,
             device=self.device,
         )
-        is_past = (self._order_indices < current_frontier_idx).float().unsqueeze(-1)
-        is_curr = (self._order_indices == current_frontier_idx).float().unsqueeze(-1)
-        is_future = (self._order_indices > current_frontier_idx).float().unsqueeze(-1)
         data["order"].x = torch.cat(
             [
                 self._static_order_features_base,
@@ -365,6 +418,13 @@ class PCBGraphBuilder:
         elif current_order is not None:
             target_order_id = current_order.order_id
 
+        target_rel = (
+            float(getattr(self.orders_dict[target_order_id], "release_time", 0.0) or 0.0)
+            if (target_order_id is not None and target_order_id in self.orders_dict)
+            else 0.0
+        )
+        slot_time_norm = max(1.0, float(max_machine_time), float(event_time), target_rel)
+
         self.slot_map = {}
         slot_features: List[List[float]] = []
         machine_slot_edges: List[Tuple[int, int]] = []
@@ -391,17 +451,18 @@ class PCBGraphBuilder:
                 else:
                     delta_s = 0.0
 
-                ready_time = (
+                pred_finish = (
                     queue.prefix_cache[position - 1]
                     if (position > 0 and queue.prefix_cache and len(queue.prefix_cache) >= position)
                     else 0.0
                 )
+                ready_time = max(float(pred_finish), float(event_time), target_rel)
                 slot_features.append([
                     position / max(1.0, float(len(queue.batches) + 1)),
                     float(position == len(queue.batches)),
                     pred_same,
                     delta_s / 20.0,
-                    ready_time / max(1.0, max_machine_time),
+                    ready_time / slot_time_norm,
                 ])
                 machine_slot_edges.append((machine_idx, slot_index))
         data["slot"].x = torch.tensor(slot_features, dtype=torch.float32, device=self.device)
@@ -410,7 +471,7 @@ class PCBGraphBuilder:
             [[
                 batch.stack_count / NORM_MAX_SPINDLES,
                 index / max(1.0, float(len(subbatches))),
-                batch.stack_count / NORM_MAX_SPINDLES,
+                batch.stack_count / max(1.0, float(self.orders_dict[batch.order_id].W)),
                 (self.orders_dict[batch.order_id].N / max(1.0, self.orders_dict[batch.order_id].efficiency)) / NORM_WORKLOAD_HOURS,
                 float(index == current_sub_batch_idx),
             ] for index, batch in enumerate(subbatches)],
@@ -465,7 +526,6 @@ class PCBGraphBuilder:
                     for idx, queued in enumerate(q.batches):
                         if queued.u_id == batch.u_id:
                             assigned_queue_and_pos = (mid, idx)
-                            batch.machine_id = mid
                             break
                     if assigned_queue_and_pos is not None:
                         break
@@ -474,12 +534,18 @@ class PCBGraphBuilder:
                 assigned_mid, assigned_idx = assigned_queue_and_pos
                 assigned_positions.setdefault(assigned_mid, []).append((assigned_idx, subbatch_idx))
                 continue
+            frozen_set = frozenset(int(uid) for uid in frozen_uids) if frozen_uids is not None else frozenset()
             for machine_id in order.eligible_machines:
                 machine = self.machines_dict.get(machine_id)
                 if machine is None or machine.spindles < batch.stack_count:
                     continue
                 subbatch_machine_edges.append((subbatch_idx, self.machine_to_idx[machine_id]))
-                for position in range(len(solution.machine_queues[machine_id].batches) + 1):
+                q_batches = solution.machine_queues[machine_id].batches
+                frozen_tail = (
+                    max((idx for idx, queued in enumerate(q_batches) if queued.u_id in frozen_set), default=-1) + 1
+                    if frozen_set else 0
+                )
+                for position in range(frozen_tail, len(q_batches) + 1):
                     subbatch_slot_edges.append((subbatch_idx, self.slot_map[(machine_id, position)]))
 
         precedence_edges: List[Tuple[int, int]] = []

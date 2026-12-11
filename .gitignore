@@ -9,6 +9,7 @@ __pycache__/
 env/
 venv/
 ENV/
+*.egg-info/
 
 # IDE and temporary files
 .idea/
@@ -20,21 +21,25 @@ ENV/
 *.lock
 .dynamic_multi_scenario_trainer.lock
 pause.flag
+debug_artifacts/
 
 # OS files
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# Experiment outputs, datasets, checkpoints, and READMEs
+# Experiment outputs, datasets, checkpoints, and office artifacts
 result/
 data/*
 !data/generators/
-README.md
+!data/active_experiment_package.json
+!data/eligibility_policy_v20261022.json
 *.xlsx
 *.xls
 *.csv
 *.ndjson
 *.pt
 *.pth
+*.pptx
+*.vsdx
 events.out.tfevents.*

@@ -72,4 +72,5 @@ def train_async(trainer,paths,episodes,workers,seed,max_events,offset=0,total_ep
                       f"loss={loss_s} staleness={staleness} time={result['elapsed_seconds']:.1f}s",flush=True)
                 logs.append(result)
                 if submitted<episodes: submit()
+    logs.sort(key=lambda r:int(r['episode']))
     return logs

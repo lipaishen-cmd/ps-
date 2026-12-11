@@ -1,10 +1,12 @@
 import copy
 import random
 from dataclasses import dataclass, asdict
+import numpy as np
 import torch
 from torch import nn
-from hppo_trainer import HPPOTrainer
+from hppo_trainer import FORMAL_DYNAMIC_REWARD_SCALE, HPPOTrainer
 from critics import SharedValueCritic
+from scope_selector import DEFAULT_SCOPE_MODE
 from . import METHODS
 from .networks import AttentionEncoder, SplitHead, PlacementHead
 
@@ -40,8 +42,8 @@ class ExternalTrainer(HPPOTrainer):
         if not 0<=c.mutation<1 or not 0<=c.epsilon<1: raise ValueError('invalid exploration')
         if not 0<c.target_tau<=1 or c.batch_size<1 or c.replay_size<1: raise ValueError('invalid replay')
         target_device=torch.device('cuda' if torch.cuda.is_available() else 'cpu') if device is None else torch.device(device)
-        super().__init__([], 'Pool_D',d_h=c.width,lr=c.lr,gamma=c.gamma,gae_lambda=0.95,device=target_device)
-        self.method=method; self.method_id=METHODS[method]; self.replay=[]
+        super().__init__([], 'Pool_D',d_h=c.width,lr=c.lr,gamma=c.gamma,gae_lambda=0.95,device=target_device,scope_mode=DEFAULT_SCOPE_MODE)
+        self.method=method; self.method_id=METHODS[method]; self.replay=[]; self.reward_scale=float(FORMAL_DYNAMIC_REWARD_SCALE)
         q=method in ('etdqn','iddqn')
         self.hgnn=AttentionEncoder(c.width,method=='transformer_a3c',c.history)
         self.manager_policy=SplitHead(c.width,'q' if q else 'actor',c.epsilon if q else (c.mutation if method=='am_a2c' else 0))
@@ -157,7 +159,17 @@ class ExternalTrainer(HPPOTrainer):
                                 _,online,_=self.forward_row(nxt)
                                 _,target,_=self.forward_row(nxt,self.target)
                                 y=y+self.gamma**r['tau']*target[online.argmax()]
-                    losses[r['role']].append(nn.functional.smooth_l1_loss(q[r['action']],y))
+                    td_loss=nn.functional.smooth_l1_loss(q[r['action']],y)
+                    if self.method=='etdqn':
+                        # DQfD large-margin ranking loss prevents Q-inversion when teacher returns are <= 0.
+                        legal_mask=torch.isfinite(q)
+                        if int(legal_mask.sum().item())>1:
+                            margin=torch.full_like(q,0.5)
+                            margin[r['action']]=0.0
+                            masked_q=q.masked_fill(~legal_mask,-float('inf'))
+                            margin_loss=torch.clamp((masked_q+margin).max()-q[r['action']],min=0.0)
+                            td_loss=td_loss+margin_loss
+                    losses[r['role']].append(td_loss)
                 active=[torch.stack(v).mean() for v in losses.values() if v]
                 out=self.optimize(torch.stack(active).mean())
                 if self.method=='iddqn':
@@ -173,8 +185,8 @@ class ExternalTrainer(HPPOTrainer):
                         model=self.model.state_dict(),target=self.target.state_dict(),
                         optimizer=self.optimizer.state_dict(),updates=self.training_updates,
                         replay=self.replay,metadata=metadata,
-                        python_rng=random.getstate(),torch_rng=torch.get_rng_state(),
-                        cuda_rng=cuda_rng),path)
+                        python_rng=random.getstate(),numpy_rng=np.random.get_state(),
+                        torch_rng=torch.get_rng_state(),cuda_rng=cuda_rng),path)
     @classmethod
     def load(cls,path,device=None,restore_rng=False):
         # Only load locally generated, trusted checkpoints (graphs require pickle).
@@ -185,8 +197,19 @@ class ExternalTrainer(HPPOTrainer):
         obj.optimizer.load_state_dict(payload['optimizer']); obj.replay=payload['replay']
         obj.training_updates=payload['updates']
         if restore_rng:
-            if 'python_rng' in payload: random.setstate(payload['python_rng'])
-            if 'torch_rng' in payload: torch.set_rng_state(payload['torch_rng'])
+            if 'python_rng' in payload and payload['python_rng'] is not None:
+                random.setstate(payload['python_rng'])
+            if 'numpy_rng' in payload and payload['numpy_rng'] is not None:
+                np.random.set_state(payload['numpy_rng'])
+            if 'torch_rng' in payload and payload['torch_rng'] is not None:
+                torch_rng=payload['torch_rng']
+                if isinstance(torch_rng,torch.Tensor):
+                    torch_rng=torch_rng.detach().cpu().to(dtype=torch.uint8)
+                torch.set_rng_state(torch_rng)
             if payload.get('cuda_rng') is not None and torch.cuda.is_available():
-                torch.cuda.set_rng_state_all(payload['cuda_rng'])
+                cuda_rng=[
+                    state.detach().cpu().to(dtype=torch.uint8) if isinstance(state,torch.Tensor) else state
+                    for state in payload['cuda_rng']
+                ]
+                torch.cuda.set_rng_state_all(cuda_rng)
         return obj,payload['metadata']

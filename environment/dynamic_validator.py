@@ -186,6 +186,13 @@ def validate_dynamic_excel(filepath: str) -> Dict[str, Any]:
         raise FileNotFoundError(f"文件不存在: '{filepath}'")
 
     wb = openpyxl.load_workbook(filepath, data_only=True)
+    try:
+        return _validate_dynamic_workbook(wb)
+    finally:
+        wb.close()
+
+
+def _validate_dynamic_workbook(wb: Any) -> Dict[str, Any]:
     all_sheets = wb.sheetnames
     errors: List[str] = []
 
@@ -591,6 +598,9 @@ def validate_dynamic_excel(filepath: str) -> Dict[str, Any]:
 
 # 高级加载接口
 
+_DYNAMIC_WORKBOOK_CACHE: Dict[Tuple[str, int, int, str], Tuple[List[Order], List[DynamicInsertEvent]]] = {}
+
+
 def load_dynamic_orders_and_events(
     filepath: str,
     instance_name: str,
@@ -599,98 +609,49 @@ def load_dynamic_orders_and_events(
     针对指定静态实例（例如 'Sheet1'），同时加载其初始订单和对应的动态插单事件列表。
     返回：(初始订单列表, 按实际到达时刻升序排序的动态插单事件列表)
     """
-    validate_dynamic_excel(filepath)
+    import copy
+
+    abs_path = os.path.abspath(filepath)
+    stat_info = os.stat(abs_path)
+    cache_key = (abs_path, int(stat_info.st_mtime_ns), int(stat_info.st_size), str(instance_name))
+    cached = _DYNAMIC_WORKBOOK_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached[0]), copy.deepcopy(cached[1])
+
+    validate_dynamic_excel(abs_path)
 
     wb = openpyxl.load_workbook(filepath, data_only=True)
-    if instance_name not in wb.sheetnames:
-        raise ValueError(f"指定实例 '{instance_name}' 不存在于 '{filepath}' 中。")
+    try:
+        if instance_name not in wb.sheetnames:
+            raise ValueError(f"指定实例 '{instance_name}' 不存在于 '{filepath}' 中。")
 
-    # 1. 加载初始订单
-    ws = wb[instance_name]
-    rows = list(ws.iter_rows(values_only=True))
-    f2c = parse_row_headers(rows[0])
+        # 1. 加载初始订单
+        ws = wb[instance_name]
+        rows = list(ws.iter_rows(values_only=True))
+        f2c = parse_row_headers(rows[0])
 
-    initial_orders: List[Order] = []
-    for row in rows[1:]:
-        if all(c is None or str(c).strip() == "" for c in row):
-            continue
-        oid = _norm(row[f2c["order_id"]])
-        if not oid:
-            continue
-        ptype = _norm(row[f2c["process_type"]])
-        ptype_std = PROCESS_BACKDRILL if ptype in ("背钻", "backdrill") else PROCESS_DRILL
-        location = f"实例 '{instance_name}' 订单 '{oid}'"
-        q = _parse_positive_int(row[f2c["Q"]], "Q", location)
-        s = _parse_positive_int(row[f2c["S"]], "S", location)
-        n = _parse_positive_int(row[f2c["N"]], "N", location)
-        eff = _parse_efficiency(row[f2c["efficiency"]], location)
-        col_grade = f2c.get("raw_machine_grade")
-        raw_grade = _norm(row[col_grade]) if col_grade is not None and col_grade < len(row) else ""
-        col_pri = f2c.get("priority")
-        pri = _norm(row[col_pri]) if col_pri is not None and col_pri < len(row) else PRIORITY_NORMAL
-        col_due = f2c.get("due_date")
-        due_val = _parse_nonnegative_float(row[col_due], "交期", location) if col_due is not None and col_due < len(row) and row[col_due] not in (None, "") else None
-
-        order = Order(
-            order_id=oid,
-            process_type=ptype_std,
-            Q=q,
-            S=s,
-            W=math.ceil(q / s),
-            N=n,
-            efficiency=eff,
-            H=DEFAULT_H_MAP[ptype_std],
-            raw_machine_grade=raw_grade,
-            expected_arrival_time=0.0,
-            actual_arrival_time=0.0,
-            release_time=0.0,
-            priority=pri if pri in VALID_PRIORITIES else PRIORITY_NORMAL,
-            due_date=due_val,
-            instance_name=instance_name,
-            status="初始",
-            is_forecasted=True,
-        )
-        initial_orders.append(order)
-
-    build_eligibility_matrix(initial_orders, strict=True)
-    validate_cross_pool_isolation(initial_orders)
-
-    # 2. 加载该实例的动态插单事件
-    events: List[DynamicInsertEvent] = []
-    if "动态插单" in wb.sheetnames:
-        ws_dyn = wb["动态插单"]
-        drows = list(ws_dyn.iter_rows(values_only=True))
-        d_f2c = parse_row_headers(drows[0])
-        for row in drows[1:]:
+        initial_orders: List[Order] = []
+        for row in rows[1:]:
             if all(c is None or str(c).strip() == "" for c in row):
                 continue
-            inst = _norm(row[d_f2c["instance_name"]])
-            if inst != instance_name:
+            oid = _norm(row[f2c["order_id"]])
+            if not oid:
                 continue
-
-            ev_id = _norm(row[d_f2c["event_id"]])
-            oid = _norm(row[d_f2c["order_id"]])
-            ptype = _norm(row[d_f2c["process_type"]])
+            ptype = _norm(row[f2c["process_type"]])
             ptype_std = PROCESS_BACKDRILL if ptype in ("背钻", "backdrill") else PROCESS_DRILL
-            location = f"动态插单事件 '{ev_id}' 订单 '{oid}'"
-            q = _parse_positive_int(row[d_f2c["Q"]], "Q", location)
-            s = _parse_positive_int(row[d_f2c["S"]], "S", location)
-            n = _parse_positive_int(row[d_f2c["N"]], "N", location)
-            eff = _parse_efficiency(row[d_f2c["efficiency"]], location)
-            raw_grade = _norm(row[d_f2c["raw_machine_grade"]])
-
-            exp_str = _norm(row[d_f2c["expected_arrival_time"]])
-            is_forecasted = exp_str != UNFORECASTED_TAG
-            exp_time = _parse_nonnegative_float(exp_str, "预计到达时刻", location) if is_forecasted else None
-
-            act_time = float(row[d_f2c["actual_arrival_time"]])
-            rel_time = float(row[d_f2c["release_time"]])
-            pri = _norm(row[d_f2c["priority"]])
-            st = _norm(row[d_f2c["status"]])
-            col_due = d_f2c.get("due_date")
+            location = f"实例 '{instance_name}' 订单 '{oid}'"
+            q = _parse_positive_int(row[f2c["Q"]], "Q", location)
+            s = _parse_positive_int(row[f2c["S"]], "S", location)
+            n = _parse_positive_int(row[f2c["N"]], "N", location)
+            eff = _parse_efficiency(row[f2c["efficiency"]], location)
+            col_grade = f2c.get("raw_machine_grade")
+            raw_grade = _norm(row[col_grade]) if col_grade is not None and col_grade < len(row) else ""
+            col_pri = f2c.get("priority")
+            pri = _norm(row[col_pri]) if col_pri is not None and col_pri < len(row) else PRIORITY_NORMAL
+            col_due = f2c.get("due_date")
             due_val = _parse_nonnegative_float(row[col_due], "交期", location) if col_due is not None and col_due < len(row) and row[col_due] not in (None, "") else None
 
-            ord_obj = Order(
+            order = Order(
                 order_id=oid,
                 process_type=ptype_std,
                 Q=q,
@@ -700,32 +661,94 @@ def load_dynamic_orders_and_events(
                 efficiency=eff,
                 H=DEFAULT_H_MAP[ptype_std],
                 raw_machine_grade=raw_grade,
-                expected_arrival_time=exp_time,
-                actual_arrival_time=act_time,
-                release_time=rel_time,
+                expected_arrival_time=0.0,
+                actual_arrival_time=0.0,
+                release_time=0.0,
                 priority=pri if pri in VALID_PRIORITIES else PRIORITY_NORMAL,
                 due_date=due_val,
-                event_id=ev_id,
                 instance_name=instance_name,
-                status=st,
-                is_forecasted=is_forecasted,
+                status="初始",
+                is_forecasted=True,
             )
-            build_eligibility_matrix([ord_obj], strict=True)
-            validate_cross_pool_isolation([ord_obj])
+            initial_orders.append(order)
 
-            ev = DynamicInsertEvent(
-                event_id=ev_id,
-                instance_name=instance_name,
-                order=ord_obj,
-                expected_arrival_time=exp_time,
-                actual_arrival_time=act_time,
-                release_time=rel_time,
-                priority=pri,
-                status=st,
-                is_forecasted=is_forecasted,
-            )
-            events.append(ev)
+        build_eligibility_matrix(initial_orders, strict=True)
+        validate_cross_pool_isolation(initial_orders)
+
+        # 2. 加载该实例的动态插单事件
+        events: List[DynamicInsertEvent] = []
+        if "动态插单" in wb.sheetnames:
+            ws_dyn = wb["动态插单"]
+            drows = list(ws_dyn.iter_rows(values_only=True))
+            d_f2c = parse_row_headers(drows[0])
+            for row in drows[1:]:
+                if all(c is None or str(c).strip() == "" for c in row):
+                    continue
+                inst = _norm(row[d_f2c["instance_name"]])
+                if inst != instance_name:
+                    continue
+
+                ev_id = _norm(row[d_f2c["event_id"]])
+                oid = _norm(row[d_f2c["order_id"]])
+                ptype = _norm(row[d_f2c["process_type"]])
+                ptype_std = PROCESS_BACKDRILL if ptype in ("背钻", "backdrill") else PROCESS_DRILL
+                location = f"动态插单事件 '{ev_id}' 订单 '{oid}'"
+                q = _parse_positive_int(row[d_f2c["Q"]], "Q", location)
+                s = _parse_positive_int(row[d_f2c["S"]], "S", location)
+                n = _parse_positive_int(row[d_f2c["N"]], "N", location)
+                eff = _parse_efficiency(row[d_f2c["efficiency"]], location)
+                raw_grade = _norm(row[d_f2c["raw_machine_grade"]])
+
+                exp_str = _norm(row[d_f2c["expected_arrival_time"]])
+                is_forecasted = exp_str != UNFORECASTED_TAG
+                exp_time = _parse_nonnegative_float(exp_str, "预计到达时刻", location) if is_forecasted else None
+
+                act_time = _parse_nonnegative_float(row[d_f2c["actual_arrival_time"]], "实际到达时刻", location)
+                rel_time = _parse_nonnegative_float(row[d_f2c["release_time"]], "释放时刻", location)
+                pri = _norm(row[d_f2c["priority"]])
+                st = _norm(row[d_f2c["status"]])
+                col_due = d_f2c.get("due_date")
+                due_val = _parse_nonnegative_float(row[col_due], "交期", location) if col_due is not None and col_due < len(row) and row[col_due] not in (None, "") else None
+
+                ord_obj = Order(
+                    order_id=oid,
+                    process_type=ptype_std,
+                    Q=q,
+                    S=s,
+                    W=math.ceil(q / s),
+                    N=n,
+                    efficiency=eff,
+                    H=DEFAULT_H_MAP[ptype_std],
+                    raw_machine_grade=raw_grade,
+                    expected_arrival_time=exp_time,
+                    actual_arrival_time=act_time,
+                    release_time=rel_time,
+                    priority=pri if pri in VALID_PRIORITIES else PRIORITY_NORMAL,
+                    due_date=due_val,
+                    event_id=ev_id,
+                    instance_name=instance_name,
+                    status=st,
+                    is_forecasted=is_forecasted,
+                )
+                build_eligibility_matrix([ord_obj], strict=True)
+                validate_cross_pool_isolation([ord_obj])
+
+                ev = DynamicInsertEvent(
+                    event_id=ev_id,
+                    instance_name=instance_name,
+                    order=ord_obj,
+                    expected_arrival_time=exp_time,
+                    actual_arrival_time=act_time,
+                    release_time=rel_time,
+                    priority=pri,
+                    status=st,
+                    is_forecasted=is_forecasted,
+                )
+                events.append(ev)
+    finally:
+        wb.close()
 
     # 按照实际到达时刻升序排序（重调度事件驱动流）
     events.sort(key=lambda x: (x.actual_arrival_time, x.event_id))
+    _DYNAMIC_WORKBOOK_CACHE[cache_key] = (copy.deepcopy(initial_orders), copy.deepcopy(events))
     return initial_orders, events

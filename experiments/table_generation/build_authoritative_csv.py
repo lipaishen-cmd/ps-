@@ -39,7 +39,7 @@ for directory in (
 
 import torch
 
-from audit_anomalies import _load_trainer, load_l3_config
+from table_common import load_table_config, load_trained_policy
 from baselines.baseline_config import BaselineConfig
 from baselines.baseline_runtime import run_rule_scenario
 from data_models import POOL_D
@@ -160,6 +160,7 @@ def _eval_learning_model(
         k_seed=int(config["k_seed"]),
         delta_k=int(config["delta_k"]),
         formal_mode=True,
+        scope_mode=str(getattr(trainer, "scope_mode", "causal_physics")),
     )
     with torch.inference_mode():
         decisions = trainer.collect_dynamic_episode(
@@ -226,7 +227,7 @@ def build_authoritative_artifacts(
     skip_missing_seeds: bool = False,
 ) -> Dict[str, Any]:
     """Build independent authoritative CSVs & 6B files per seed (seed_1, seed_2, seed_3)."""
-    config, config_sha = load_l3_config(config_path)
+    config, config_sha = load_table_config(config_path)
     torch.set_num_threads(int(config["cpu_threads"]))
     scenarios = _load_scenario_metadata_records(include_l4=include_l4)
 
@@ -264,10 +265,12 @@ def build_authoritative_artifacts(
                 "feasible": bool(res.completed),
                 "accept_rate": res.committed_events / max(1, res.event_count),
                 "n_fail_events": res.event_count - res.committed_events,
+                "scenario_sha256": item["sha256"],
+                "checkpoint_type": "not_applicable",
             })
         rule_cache[sid] = rule_results
 
-    # Select deployable best single rule per stage strictly from train + val (L10)
+    # Select deployable best single rule per stage strictly from train + val
     deployable_rule_by_stage: Dict[int, str] = {}
     for stage in sorted(by_stage.keys()):
         train_val_sids = [
@@ -321,7 +324,7 @@ def build_authoritative_artifacts(
             all_orders = [*sample_orders, *(ev.order for ev in events)]
             for method_id in (config["main_method"], config["ablation_method"]):
                 ckpt_path = (ROOT / config["checkpoints"][method_id].format(stage=stage, seed=seed)).resolve()
-                trainers[(method_id, stage)] = _load_trainer(method_id, ckpt_path, all_orders)
+                trainers[(method_id, stage)] = load_trained_policy(method_id, ckpt_path, all_orders)
                 ckpt_hashes[f"{method_id}:S{stage}:seed{seed}"] = _sha256(ckpt_path)
 
         long_eval_rows: List[Dict[str, Any]] = list(rule_long_rows)
@@ -345,13 +348,18 @@ def build_authoritative_artifacts(
                     "feasible": bool(res_m["completed"]),
                     "accept_rate": res_m["accept_rate"],
                     "n_fail_events": res_m["n_fail_events"],
+                    "scenario_sha256": item["sha256"],
+                    "checkpoint_type": "best",
                 })
                 method_vals[method_id] = float(res_m["cmax"]) if (res_m["completed"] and res_m["cmax"] is not None) else None
 
             prop_cmax = method_vals[config["main_method"]]
             abla_cmax = method_vals[config["ablation_method"]]
             valid_rules = [(float(rule_results[r]), idx, r) for idx, r in enumerate(config["rules"]) if rule_results[r] is not None]
-            min_rule_cmax, _, min_rule_name = min(valid_rules, key=lambda t: (t[0], t[1]))
+            if valid_rules:
+                min_rule_cmax, _, min_rule_name = min(valid_rules, key=lambda t: (t[0], t[1]))
+            else:
+                min_rule_cmax, min_rule_name = None, ""
             dep_name = deployable_rule_by_stage[stage]
             dep_cmax = rule_results[dep_name]
 

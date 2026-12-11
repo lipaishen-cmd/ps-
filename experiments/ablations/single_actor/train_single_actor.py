@@ -1,4 +1,4 @@
-"""Train the sole C2 ablation: AD-HG-SAPPO single-Actor PPO."""
+"""Train the single-Actor ablation: AD-HG-SAPPO single-Actor PPO."""
 
 from __future__ import annotations
 
@@ -28,13 +28,22 @@ from dynamic_event_manager import (
     INITIAL_SOLUTION_BUILDER_VERSION,
     INITIAL_SOLUTION_DISPATCH_RULE,
 )
-from dynamic_multi_scenario_trainer import DynamicMultiScenarioTrainer
+from dynamic_multi_scenario_trainer import (
+    DynamicMultiScenarioTrainer,
+    _acquire_single_training_process_lock,
+)
 from dynamic_validator import load_dynamic_orders_and_events
 from hppo_trainer import (
     FORMAL_DYNAMIC_C_ENT,
     FORMAL_DYNAMIC_LR,
     FORMAL_DYNAMIC_PROTOCOL_VERSION,
     FORMAL_DYNAMIC_REWARD_SCALE,
+)
+from partition_template_generator import DEFAULT_TEMPLATE_MODE, PARTITION_GENERATOR_VERSION
+from scope_selector import (
+    DEFAULT_SCOPE_MODE,
+    SCOPE_SELECTOR_VERSION,
+    VALID_SCOPE_MODES,
 )
 from single_actor_ppo_trainer import (
     SINGLE_ACTOR_ABLATION_SCOPE,
@@ -51,7 +60,7 @@ from single_actor_ppo_trainer import (
 )
 from configs.experiment_protocol import DEFAULT_FORMAL_SEED, FORMAL_SEEDS, validate_formal_seed
 
-C2_RESULTS_DIR = PROJECT_ROOT / "result" / "消融实验"
+SINGLE_ACTOR_RESULTS_DIR = PROJECT_ROOT / "result" / "消融实验"
 
 
 def _sha256(path: Path) -> str:
@@ -63,11 +72,11 @@ def _sha256(path: Path) -> str:
 
 
 def resolve_single_actor_run_paths(stage: int, seed: int) -> Dict[str, Path]:
-    """Resolve the non-overwriting result layout shared by all C2 entry points."""
+    """Resolve the non-overwriting result layout shared by all AD-HG-SAPPO entry points."""
     if stage not in (1, 2, 3):
         raise ValueError(f"stage must be 1, 2 or 3; received {stage!r}.")
     seed = validate_formal_seed(seed)
-    run_dir = C2_RESULTS_DIR / f"stage{stage}" / f"seed_{seed}"
+    run_dir = SINGLE_ACTOR_RESULTS_DIR / f"stage{stage}" / f"seed_{seed}"
     return {
         "run_dir": run_dir,
         "best_checkpoint": run_dir / f"stage{stage}_best.pt",
@@ -84,7 +93,7 @@ def resolve_single_actor_start_mode(
     resume: bool = False,
     fresh_start: bool = False,
 ) -> tuple[bool, str]:
-    """Resolve a safe C2 start mode without silently mixing result generations."""
+    """Resolve a safe AD-HG-SAPPO start mode without silently mixing result generations."""
     if resume and fresh_start:
         raise ValueError("--resume 与 --fresh-start 不能同时使用。")
 
@@ -105,7 +114,7 @@ def resolve_single_actor_start_mode(
     if resume:
         if not (has_latest and has_log):
             raise FileNotFoundError(
-                "C2 续训需要成对的 latest checkpoint 与训练日志："
+                "AD-HG-SAPPO 续训需要成对的 latest checkpoint 与训练日志："
                 f"latest={has_latest}, log={has_log}。"
             )
         return True, "resume"
@@ -113,7 +122,7 @@ def resolve_single_actor_start_mode(
         return True, "auto_resume"
     if has_any_result:
         raise RuntimeError(
-            "检测到孤立或残缺的 C2 训练产物。为防止混合新旧结果，"
+            "检测到孤立或残缺的 AD-HG-SAPPO 训练产物。为防止混合新旧结果，"
             "请恢复成对的日志与 latest checkpoint，或显式使用 --fresh-start。"
         )
     return False, "new"
@@ -136,6 +145,8 @@ class SingleActorMultiScenarioTrainer(DynamicMultiScenarioTrainer):
             reward_mode=str(kwargs.get("reward_mode", "scaled_relative")),
             target_kl=float(kwargs.get("target_kl", 0.05)),
             max_kl=float(kwargs.get("max_kl", 0.15)),
+            template_mode=self.template_mode,
+            scope_mode=self.scope_mode,
         )
         self.checkpoint_payload = None
         if checkpoint_in:
@@ -155,6 +166,7 @@ def train_single_actor_stage(
     device: str = "cuda",
     resume: bool = False,
     fresh_start: bool = False,
+    scope_mode: str = DEFAULT_SCOPE_MODE,
 ) -> Dict[str, Any]:
     """Train one independent Stage under the main experiment's protocol."""
     if stage not in (1, 2, 3):
@@ -168,6 +180,7 @@ def train_single_actor_stage(
     paths = resolve_single_actor_run_paths(stage, seed)
     run_dir = paths["run_dir"]
     run_dir.mkdir(parents=True, exist_ok=True)
+    _acquire_single_training_process_lock(str(run_dir))
     best_checkpoint = paths["best_checkpoint"]
     latest_checkpoint = paths["latest_checkpoint"]
     log_path = paths["log"]
@@ -179,13 +192,13 @@ def train_single_actor_stage(
         fresh_start=fresh_start,
     )
     if start_mode == "fresh_start":
-        print(f"[C2 启动模式] Stage {stage}, seed={seed} 显式从随机初始化开始。")
+        print(f"[AD-HG-SAPPO 启动模式] Stage {stage}, seed={seed} 显式从随机初始化开始。")
     elif start_mode == "auto_resume":
-        print(f"[C2 启动模式] Stage {stage}, seed={seed} 检测到成对断点，自动续训。")
+        print(f"[AD-HG-SAPPO 启动模式] Stage {stage}, seed={seed} 检测到成对断点，自动续训。")
     elif start_mode == "resume":
-        print(f"[C2 启动模式] Stage {stage}, seed={seed} 按 --resume 续训。")
+        print(f"[AD-HG-SAPPO 启动模式] Stage {stage}, seed={seed} 按 --resume 续训。")
     else:
-        print(f"[C2 启动模式] Stage {stage}, seed={seed} 未发现历史结果，全新训练。")
+        print(f"[AD-HG-SAPPO 启动模式] Stage {stage}, seed={seed} 未发现历史结果，全新训练。")
 
     selected_device = torch.device(
         device if device == "cuda" and torch.cuda.is_available() else "cpu"
@@ -209,6 +222,8 @@ def train_single_actor_stage(
         target_kl=0.05,
         max_kl=0.15,
         c_ent=FORMAL_DYNAMIC_C_ENT,
+        template_mode=DEFAULT_TEMPLATE_MODE,
+        scope_mode=scope_mode,
     )
     contract = {
         "method_id": SINGLE_ACTOR_METHOD_ID,
@@ -226,6 +241,10 @@ def train_single_actor_stage(
         "protocol_version": FORMAL_DYNAMIC_PROTOCOL_VERSION,
         "initial_solution_builder_version": INITIAL_SOLUTION_BUILDER_VERSION,
         "initial_solution_dispatch_rule": INITIAL_SOLUTION_DISPATCH_RULE,
+        "template_mode": driver.template_mode,
+        "partition_generator_version": PARTITION_GENERATOR_VERSION,
+        "scope_mode": driver.scope_mode,
+        "scope_selector_version": SCOPE_SELECTOR_VERSION,
         "stage": stage,
         "seed": seed,
         "train_scenarios": [Path(path).name for path in driver.train_files],
@@ -252,9 +271,24 @@ def train_single_actor_stage(
     contract["dataset_manifest_sha256"] = _sha256(manifest_path)
     contract["active_package_path"] = str(active_package_path.relative_to(PROJECT_ROOT))
     contract["active_package_sha256"] = _sha256(active_package_path)
+    if episodes is not None:
+        if episodes <= 0:
+            raise ValueError(f"episodes must be positive; got {episodes!r}.")
+        if driver.stage_quota_override is not None and sum(driver.stage_quota_override) != episodes:
+            driver.stage_quota_override = None
+
+    effective_total_episodes = (
+        episodes if episodes is not None else sum(driver.stage_quota_override or [])
+    )
+    if effective_resume:
+        driver.validate_resume_log(
+            str(log_path),
+            total_episodes=effective_total_episodes,
+            checkpoint_payload=driver.checkpoint_payload,
+        )
+
     driver.trainer.checkpoint_contract = dict(contract)
     metadata_path.write_text(json.dumps(contract, ensure_ascii=False, indent=2), encoding="utf-8")
-
     result = driver.train(
         total_episodes=episodes,
         episodes_per_scenario=300,
@@ -295,7 +329,7 @@ def main(argv: Optional[list[str]] = None, fixed_stage: Optional[int] = None) ->
         raise ValueError(f"fixed_stage must be 1, 2 or 3; received {fixed_stage!r}.")
 
     parser = argparse.ArgumentParser(
-        description="训练唯一 C2 消融：单 Actor、单轨迹、单 PPO 目标（AD-HG-SAPPO）"
+        description="训练单 Actor 架构消融：单 Actor、单轨迹、单 PPO 目标（AD-HG-SAPPO）"
     )
     if fixed_stage is None:
         parser.add_argument("--stage", default="1", choices=("1", "2", "3", "all"))
@@ -317,12 +351,18 @@ def main(argv: Optional[list[str]] = None, fixed_stage: Optional[int] = None) ->
     parser.add_argument("--rollout-scenarios", type=int, default=6)
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument(
+        "--scope-mode",
+        choices=VALID_SCOPE_MODES,
+        default=DEFAULT_SCOPE_MODE,
+        help="受影响域选择模式：默认 causal_physics（基于负荷均衡与完工下界的确定性选域，与主方法对齐）。",
+    )
     start_mode = parser.add_mutually_exclusive_group()
     start_mode.add_argument("--resume", action="store_true")
     start_mode.add_argument(
         "--fresh-start",
         action="store_true",
-        help="强制从随机初始化开始，不加载已有 C2 断点。",
+        help="强制从随机初始化开始，不加载已有 AD-HG-SAPPO 断点。",
     )
     args = parser.parse_args(argv)
 
@@ -346,6 +386,7 @@ def main(argv: Optional[list[str]] = None, fixed_stage: Optional[int] = None) ->
             device=args.device,
             resume=args.resume,
             fresh_start=args.fresh_start,
+            scope_mode=args.scope_mode,
         )
 
 

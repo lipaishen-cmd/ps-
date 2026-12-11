@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from data_models import Machine, Order, TIME_PARAMS
+from data_models import Machine, Order
 
 
 def processing_time(order: Order, machine: Machine) -> float:
@@ -81,64 +81,3 @@ def setup_time(
         return machine.s_setup
 
 
-def batch_finish_time(
-    order: Order,
-    machine: Machine,
-    start_time: float,
-    prev_order_id: Optional[str],
-    is_first_batch: bool,
-) -> float:
-    """
-    计算批次的完工时间（便利函数）。
-
-    完工时间 = 开工时间 + 换型时间 + 加工时间
-
-    参数
-    ----
-    order          : Order
-    machine        : Machine
-    start_time     : float — 批次可以开始的最早时间（已考虑机器空闲与前驱完工）
-    prev_order_id  : Optional[str] — 前一批次订单 ID
-    is_first_batch : bool
-
-    返回
-    ----
-    (setup_t, proc_t, finish_t) — 换型时间、加工时间、完工时间（均为分钟）
-    """
-    setup_t = setup_time(machine, prev_order_id, order.order_id, is_first_batch)
-    proc_t = processing_time(order, machine)
-    finish_t = start_time + setup_t + proc_t
-    return setup_t, proc_t, finish_t
-
-
-if __name__ == "__main__":
-    from data_models import Machine, Order, MACHINE_CONFIGS, TIME_PARAMS
-
-    # 构造典型机器对象
-    machines = {cfg["machine_id"]: Machine(**cfg) for cfg in MACHINE_CONFIGS}
-
-    # 构造测试订单（源自 test_1.xlsx Sheet1 第 1 行，孔数=14386, eff=220, H=1500）
-    import math as _math
-
-    test_order = Order(
-        order_id="TEST_01",
-        process_type="钻孔",
-        Q=19, S=2, W=_math.ceil(19 / 2),
-        N=14386, efficiency=220.0, H=1500,
-    )
-
-    print("=== time_model 自验输出（TC-02 基准参考） ===")
-    print(f"订单 TEST_01: Q={test_order.Q}, S={test_order.S}, W={test_order.W}, N={test_order.N}")
-    print()
-    for mid, m in machines.items():
-        # 只计算同池合格机器
-        if test_order.process_type == "钻孔" and "B" in mid:
-            continue
-        p = processing_time(test_order, m)
-        s_first = setup_time(m, None, test_order.order_id, is_first_batch=True)
-        s_same = setup_time(m, test_order.order_id, test_order.order_id, is_first_batch=False)
-        s_cross = setup_time(m, "OTHER", test_order.order_id, is_first_batch=False)
-        print(
-            f"  机器 {mid} ({m.machine_type}): "
-            f"P={p:.4f}min | 首批换型={s_first:.1f}min | 同订单换型={s_same:.1f}min | 跨订单换型={s_cross:.1f}min"
-        )

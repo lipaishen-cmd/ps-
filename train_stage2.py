@@ -20,7 +20,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from configs.seed_choice import apply_selected_seed
 from train import run_stage
 
-SELECTED_SEED = 2
+SELECTED_SEED = 1
 
 
 if __name__ == "__main__":

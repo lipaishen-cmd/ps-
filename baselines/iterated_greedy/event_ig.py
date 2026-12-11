@@ -14,6 +14,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Dict, List
 
 ROOT = Path(__file__).resolve().parents[2]
 for _path in (ROOT, ROOT / "baselines", ROOT / "environment", ROOT / "agent"):
@@ -25,6 +26,7 @@ from baseline_runtime import _build_manager, _delivery_metrics
 from data_models import Batch, allocate_uid
 from decoder import full_decode
 from partition_template_generator import generate_partition_templates
+from scope_selector import DEFAULT_SCOPE_MODE, VALID_SCOPE_MODES
 from solution_lifecycle import normalize_solution
 
 
@@ -32,8 +34,8 @@ from solution_lifecycle import normalize_solution
 class IGConfig:
     schema: str = "pcb_event_ig_v1"
     restart_seeds: tuple = (1, 2, 3)
-    budgets: tuple = ("10x", "5s")
-    fixed_budget_s: float = 5.0
+    budgets: tuple = ("1x", "10x")
+    equal_time_multiplier: float = 1.0
     main_time_multiplier: float = 10.0
     temperature_ratio: float = 0.01
     destroy_count: int = 2
@@ -43,15 +45,18 @@ class IGConfig:
     k_seed: int = 5
     k_scope: int = 8
     delta_k: int = 4
+    scope_mode: str = DEFAULT_SCOPE_MODE
     sheet_name: str = "Sheet1"
     cpu_threads: int = 1
 
     def __post_init__(self):
+        if self.scope_mode not in VALID_SCOPE_MODES:
+            raise ValueError(f"Unknown scope_mode={self.scope_mode!r}; expected one of {VALID_SCOPE_MODES}.")
         if len(self.restart_seeds) != 3 or len(set(self.restart_seeds)) != 3:
             raise ValueError("事件级 IG requires three distinct restart seeds.")
-        if not self.budgets or any(b not in {"10x", "5s"} for b in self.budgets):
-            raise ValueError("Budget tags must be 10x or 5s.")
-        for name in ("fixed_budget_s", "main_time_multiplier", "temperature_ratio"):
+        if not self.budgets or any(b not in {"1x", "10x"} for b in self.budgets):
+            raise ValueError("Budget tags must be 1x or 10x.")
+        for name in ("equal_time_multiplier", "main_time_multiplier", "temperature_ratio"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive and finite.")
         if not math.isfinite(self.p_split) or not 0.0 <= self.p_split <= 1.0:
@@ -68,10 +73,18 @@ class IGConfig:
     def baseline(self):
         return BaselineConfig(k_seed=self.k_seed, k_scope=self.k_scope, delta_k=self.delta_k,
                               max_partition_templates=self.max_partition_templates,
+                              scope_mode=self.scope_mode,
                               sheet_name=self.sheet_name, create_output_dirs=False)
 
     def digest(self):
         return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+    def multiplier_for(self, budget_tag: str) -> float:
+        if budget_tag == "1x":
+            return float(self.equal_time_multiplier)
+        if budget_tag == "10x":
+            return float(self.main_time_multiplier)
+        raise ValueError(budget_tag)
 
 
 class SearchDeadline(Exception):
@@ -199,15 +212,67 @@ class EventIG:
             trial.machine_queues[mid].insert_at(pos, inserted)
             self.decode(trial)
         elif kind == "swap":
-            choices = [(mid, [i for i, b in enumerate(q.batches) if b.u_id not in self.protected])
-                       for mid, q in trial.machine_queues.items()]
-            choices = [(mid, indices) for mid, indices in choices if len(indices) >= 2]
-            if not choices:
+            movable_by_machine: Dict[str, List[int]] = {}
+            for mid, q in trial.machine_queues.items():
+                frozen_tail = max(
+                    (idx + 1 for idx, b in enumerate(q.batches) if b.u_id in self.context.frozen_uids),
+                    default=0,
+                )
+                indices = [
+                    i for i, b in enumerate(q.batches)
+                    if i >= frozen_tail and b.u_id not in self.protected
+                ]
+                if indices:
+                    movable_by_machine[mid] = indices
+
+            same_pairs = [
+                (mid, i, mid, j)
+                for mid, indices in movable_by_machine.items()
+                if len(indices) >= 2
+                for idx_a, i in enumerate(indices)
+                for j in indices[idx_a + 1 :]
+            ]
+            cross_pairs = []
+            mids = sorted(movable_by_machine.keys())
+            for idx_m1, m1 in enumerate(mids):
+                mach1 = self.manager.machines_dict[m1]
+                q1 = trial.machine_queues[m1].batches
+                for m2 in mids[idx_m1 + 1 :]:
+                    mach2 = self.manager.machines_dict[m2]
+                    q2 = trial.machine_queues[m2].batches
+                    for i in movable_by_machine[m1]:
+                        b1 = q1[i]
+                        o1 = self.context.orders[b1.order_id]
+                        if m2 not in o1.eligible_machines or mach2.spindles < b1.stack_count:
+                            continue
+                        for j in movable_by_machine[m2]:
+                            b2 = q2[j]
+                            o2 = self.context.orders[b2.order_id]
+                            if m1 in o2.eligible_machines and mach1.spindles >= b2.stack_count:
+                                cross_pairs.append((m1, i, m2, j))
+
+            if same_pairs and cross_pairs:
+                pool_choice = same_pairs if self.rng.random() < 0.5 else cross_pairs
+            elif same_pairs:
+                pool_choice = same_pairs
+            elif cross_pairs:
+                pool_choice = cross_pairs
+            else:
                 return None
-            mid, indices = self.rng.choice(choices)
-            i, j = self.rng.sample(indices, 2)
-            batches = trial.machine_queues[mid].batches
-            batches[i], batches[j] = batches[j], batches[i]
+
+            m1, i, m2, j = self.rng.choice(pool_choice)
+            if m1 == m2:
+                batches = trial.machine_queues[m1].batches
+                batches[i], batches[j] = batches[j], batches[i]
+            else:
+                q1 = trial.machine_queues[m1].batches
+                q2 = trial.machine_queues[m2].batches
+                b1 = copy.copy(q1[i])
+                b2 = copy.copy(q2[j])
+                b1.machine_id = m2
+                b2.machine_id = m1
+                q1[i] = b2
+                q2[j] = b1
             self.decode(trial)
         else:
             raise ValueError(kind)
@@ -231,7 +296,8 @@ class EventIG:
                 else:
                     candidate = self.neighbor(current, "destroy_repair")
                 if candidate is None:
-                    break
+                    iterations += 1
+                    continue
                 if candidate.makespan < best.makespan:
                     best = candidate
                 # Lightweight local search over relocate and swap only.
@@ -267,23 +333,21 @@ def run_ig_scenario(scenario_path, config, budget_tag, restart_seed, main_event_
     Atomic shared operations cannot be preempted: record any actual deadline miss.
     iteration_limit is exclusively a smoke-test control and marks results accordingly.
     """
-    if budget_tag not in {"10x", "5s"}:
+    if budget_tag not in {"1x", "10x"}:
         raise ValueError(budget_tag)
     if iteration_limit is not None and iteration_limit < 0:
         raise ValueError("iteration_limit must be nonnegative")
     started = time.perf_counter()
     manager = _build_manager(str(scenario_path), config.baseline())
     setup_s = time.perf_counter() - started
-    if budget_tag == "10x":
-        if not main_event_seconds or any(e not in main_event_seconds for e in manager.pending_event_ids):
-            raise ValueError("10x requires measured main-method time for EVERY scenario event.")
-        if any(not math.isfinite(float(v)) or float(v) <= 0 for v in main_event_seconds.values()):
-            raise ValueError("Main-method event times must be positive and finite.")
+    if not main_event_seconds or any(e not in main_event_seconds for e in manager.pending_event_ids):
+        raise ValueError(f"{budget_tag} requires measured main-method time for EVERY scenario event.")
+    if any(not math.isfinite(float(v)) or float(v) <= 0 for v in main_event_seconds.values()):
+        raise ValueError("Main-method event times must be positive and finite.")
     records, failure = [], None
     while manager.pending_event_ids:
         event_id = manager.pending_event_ids[0]
-        budget = (config.fixed_budget_s if budget_tag == "5s" else
-                  config.main_time_multiplier * float(main_event_seconds[event_id]))
+        budget = config.multiplier_for(budget_tag) * float(main_event_seconds[event_id])
         event_start = time.perf_counter()
         record = {"event_id": event_id, "budget_s": budget, "committed": False,
                   "initialization_s": 0.0, "search_s": 0.0, "validation_commit_s": 0.0}

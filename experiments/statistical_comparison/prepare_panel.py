@@ -5,7 +5,6 @@ import csv
 import hashlib
 import json
 import math
-import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -14,7 +13,7 @@ RULES = ("S_BASE", "FIFO", "SPT", "LPT", "EDD", "ECT")
 MAIN = "AD-HG-DAPPO"
 SINGLE = "AD-HG-SAPPO"
 DEPLOYABLE = "DEPLOYABLE_BEST_RULE"
-IG = ("IG-10x", "IG-5s")
+IG = ("IG-1x", "IG-10x")
 METHODS = (MAIN, *RULES, DEPLOYABLE, *IG, SINGLE)
 MEASURED_METHODS = (MAIN, *RULES, *IG, SINGLE)
 
@@ -65,19 +64,8 @@ def _csv(path):
         return list(csv.DictReader(stream))
 
 
-def _best_seed_from_scope_manifest(path: Path, method: str, stage: int):
-    if method in RULES:
-        return None
-    manifest = json.loads((path.parent / "run_manifest.json").read_text(encoding="utf-8-sig"))
-    checkpoint = manifest.get("checkpoints", {}).get(str(stage), {}).get("path", "")
-    match = re.search(r"seed_(\d+)[\\/]stage\d+_best\.pt$", checkpoint)
-    if manifest.get("training_scope") != 8 or not match:
-        raise ValueError(f"No verifiable stage best checkpoint in {path}")
-    return int(match.group(1))
-
-
 def load_records(paths: list[Path], index: dict, index_hash: str):
-    """Accept canonical evaluation CSV, IG runs, scope replay and rule replay JSON."""
+    """Accept canonical evaluation CSV, IG runs, and rule replay JSON."""
     records, sources = [], []
     for source in paths:
         path = source.resolve()
@@ -93,28 +81,17 @@ def load_records(paths: list[Path], index: dict, index_hash: str):
             for row in _csv(path):
                 if row["run_kind"] != "budgeted":
                     raise ValueError(f"Non-budgeted IG run: {path}")
+                budget_ok = True
+                if row.get("budget_met") not in (None, ""):
+                    budget_ok = as_bool(row["budget_met"])
+                completed_and_budgeted = as_bool(row["completed"]) and budget_ok
                 rows.append({"method_id": "IG-" + row["budget_tag"],
                     "split": row["split"], "stage": row["stage"],
                     "scenario_id": row["scenario_id"], "scenario_sha256": row["scenario_sha256"],
-                    "seed": "", "repeat": row["restart_seed"], "completed": row["completed"],
-                    "final_cmax": row["cmax"], "checkpoint_type": "not_applicable",
+                    "seed": "", "repeat": row["restart_seed"], "completed": completed_and_budgeted,
+                    "final_cmax": row["cmax"] if completed_and_budgeted else None,
+                    "checkpoint_type": "not_applicable",
                     "run_kind": "budgeted"})
-        elif name == "scope_eval.csv":
-            manifest = json.loads((path.parent / "run_manifest.json").read_text(encoding="utf-8-sig"))
-            if manifest.get("scenario_index_sha256") != index_hash:
-                raise ValueError(f"Stale scope replay: {path}")
-            for row in _csv(path):
-                if row["scope_variant"] != "default" or row["method_id"] != MAIN:
-                    continue
-                method = row["method_id"]
-                stage = int(row["stage"])
-                rows.append({"method_id": method, "split": row["split"],
-                    "stage": stage, "scenario_id": row["scenario_id"],
-                    "scenario_sha256": row["scenario_sha256"],
-                    "seed": _best_seed_from_scope_manifest(path, method, stage),
-                    "repeat": 1, "completed": row["completed"],
-                    "final_cmax": row["final_cmax"],
-                    "checkpoint_type": "best" if method == MAIN else "not_applicable"})
         elif name == "rule_replay.json":
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
             if payload.get("schema") != "six_rule_replay_v1":
@@ -140,10 +117,39 @@ def load_records(paths: list[Path], index: dict, index_hash: str):
                 if (manifest.get("scenario_index_sha256") != index_hash or
                         manifest.get("scenario_csv_sha256") != sha256(path)):
                     raise ValueError(f"Stale rule scenario results: {path}")
-            required = {"method_id", "split", "stage", "scenario_id", "scenario_sha256",
-                        "seed", "completed", "final_cmax", "checkpoint_type"}
-            if not rows or not required.issubset(rows[0]):
-                raise ValueError(f"Canonical evaluation CSV lacks fields {required}: {path}")
+            if rows and {"method", "stage", "split", "scenario_id", "seed", "cmax", "feasible"}.issubset(rows[0]) and "method_id" not in rows[0]:
+                converted = []
+                for r in rows:
+                    sp_raw = str(r["split"]).strip()
+                    if sp_raw in ("T-F", "factor_test"):
+                        continue
+                    sp_norm = "test" if sp_raw in ("T0", "T-ID", "test") else sp_raw
+                    st_int = int(r["stage"])
+                    sid_str = str(r["scenario_id"]).strip()
+                    reg = index.get((sp_norm, st_int, sid_str))
+                    if reg is None:
+                        continue
+                    m_id = str(r["method"]).strip()
+                    ckpt_type = str(r.get("checkpoint_type") or "").strip()
+                    if not ckpt_type:
+                        ckpt_type = "best" if m_id in (MAIN, SINGLE) else "not_applicable"
+                    converted.append({
+                        "method_id": m_id,
+                        "split": sp_norm,
+                        "stage": st_int,
+                        "scenario_id": sid_str,
+                        "scenario_sha256": str(r.get("scenario_sha256") or reg["sha256"]),
+                        "seed": r["seed"] if m_id in (MAIN, SINGLE) else "",
+                        "completed": r["feasible"],
+                        "final_cmax": r["cmax"],
+                        "checkpoint_type": ckpt_type,
+                    })
+                rows = converted
+            else:
+                required = {"method_id", "split", "stage", "scenario_id", "scenario_sha256",
+                            "seed", "completed", "final_cmax", "checkpoint_type"}
+                if not rows or not required.issubset(rows[0]):
+                    raise ValueError(f"Canonical evaluation CSV lacks fields {required}: {path}")
         else:
             raise ValueError(f"Unsupported evaluation artifact: {path}")
         for raw in rows:
@@ -183,14 +189,24 @@ def load_records(paths: list[Path], index: dict, index_hash: str):
                 "seed": seed, "repeat": repeat, "completed": finished,
                 "final_cmax": cmax, "source": str(path)})
         sources.append({"path": str(path), "sha256": sha256(path), "row_count": len(rows)})
-    seen = set()
+    deduped = []
+    seen: dict[tuple, dict] = {}
     for row in records:
         key = (row["method_id"], row["split"], row["stage"], row["scenario_id"],
                row["seed"], row["repeat"])
         if key in seen:
+            prev = seen[key]
+            if (
+                row["method_id"] in RULES
+                and prev["completed"] == row["completed"]
+                and prev["final_cmax"] == row["final_cmax"]
+                and prev["scenario_sha256"] == row["scenario_sha256"]
+            ):
+                continue
             raise ValueError(f"Duplicate evaluation observation: {key}")
-        seen.add(key)
-    return records, sources
+        seen[key] = row
+        deduped.append(row)
+    return deduped, sources
 
 
 def select_deployable_rules(records: list[dict], index: dict):

@@ -11,7 +11,7 @@ for path in (THIS_DIR, EXPERIMENT_ROOT, PROJECT_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from single_actor_eval import execute_c2_ablation
+from single_actor_eval import execute_single_actor_ablation
 from configs.seed_choice import DEFAULT_FORMAL_SEED, FORMAL_SEEDS, apply_selected_seed
 
 SELECTED_SEED = 1
@@ -20,7 +20,7 @@ SELECTED_SEED = 1
 if __name__ == "__main__":
     apply_selected_seed(SELECTED_SEED)
     parser = argparse.ArgumentParser(
-        description="评测唯一 C2 消融：AD-HG-DAPPO vs. AD-HG-SAPPO"
+        description="评测单 Actor 架构消融：AD-HG-DAPPO vs. AD-HG-SAPPO"
     )
     parser.add_argument("--stage", default="1", choices=("1", "2", "3", "all"))
     parser.add_argument("--split", choices=("val", "test"), default="test")
@@ -56,7 +56,7 @@ if __name__ == "__main__":
             / f"seed_{args.seed}"
             / f"stage{stage}_best.pt"
         )
-        execute_c2_ablation(
+        execute_single_actor_ablation(
             proposed_checkpoint=str(proposed_checkpoint),
             single_actor_checkpoint=str(single_checkpoint),
             split=args.split,

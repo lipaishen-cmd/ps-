@@ -85,7 +85,7 @@ def new_output(path=None, prefix="ig"):
 def load_main_times(path, scenarios, config):
     """A calibrated bundle is hash-bound to this machine, source, config and data."""
     if not path:
-        raise ValueError("10x requires --main-timing from calibrate_main.py; no estimated timing is substituted.")
+        raise ValueError("1x/10x requires --main-timing from calibrate_main.py; no estimated timing is substituted.")
     path = Path(path)
     meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8-sig"))
     import torch
@@ -160,7 +160,7 @@ def parser():
     p.add_argument("--split", choices=["test", "factor_test", "val"], default="test")
     p.add_argument("--stage", type=int, choices=[1, 2, 3], default=1, help="Stage 1, 2, or 3 (default: 1)")
     p.add_argument("--scenario", action="append", help="Registered scenario ID; repeat to select multiple.")
-    p.add_argument("--budget", choices=["10x", "5s", "both"], default="5s", help="Budget tag (default: 5s)")
+    p.add_argument("--budget", choices=["1x", "10x", "both"], default="1x", help="Budget tag (default: 1x)")
     p.add_argument("--main-timing", help="main_event_times.csv produced by calibrate_main.py")
     p.add_argument("--output", help="New directory; an existing directory is never overwritten.")
     p.add_argument("--smoke-iterations", type=int, help="Iteration cap; all results explicitly marked smoke.")
@@ -176,7 +176,7 @@ def main(argv=None):
     torch.set_num_threads(config.cpu_threads)
     scenarios = select_scenarios(args.split, args.stage, args.scenario)
     budgets = config.budgets if args.budget == "both" else [args.budget]
-    times = load_main_times(args.main_timing, scenarios, config) if "10x" in budgets else {}
+    times = load_main_times(args.main_timing, scenarios, config)
     output = new_output(args.output)
     write_json(output / "run_manifest.json", {"config": asdict(config), "config_sha256": config.digest(),
         "source_sha256": source_hash(), "machine": machine_info(config), "torch": torch.__version__,

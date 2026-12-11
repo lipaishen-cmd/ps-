@@ -22,16 +22,16 @@ THIS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = THIS_DIR.parents[1]
 
 ABLATION_RESULTS_ROOT = PROJECT_ROOT / "result" / "消融实验"
-C2_RESULTS_DIR = ABLATION_RESULTS_ROOT
+SINGLE_ACTOR_RESULTS_DIR = ABLATION_RESULTS_ROOT
 
 # 主方法与唯一消融方法标识
 PROPOSED_METHOD_ID = "AD-HG-DAPPO"
-C2_PRIMARY_ABLATION_ID = "AD-HG-SAPPO"  # 唯一消融：层级双策略 PPO 到统一单策略 PPO
+SINGLE_ACTOR_METHOD_ID = "AD-HG-SAPPO"  # 唯一消融：层级双策略 PPO 到统一单策略 PPO
 
 
 def ensure_ablation_result_tree() -> None:
     """创建主结果根目录和唯一单 Actor 消融结果目录。"""
-    for result_dir in (ABLATION_RESULTS_ROOT, C2_RESULTS_DIR):
+    for result_dir in (ABLATION_RESULTS_ROOT, SINGLE_ACTOR_RESULTS_DIR):
         result_dir.mkdir(parents=True, exist_ok=True)
 
 
@@ -264,27 +264,31 @@ def compute_perturbation_metrics(
     # 1. 提取旧批次在初始解中的机台归属、同机排位投影与开工时刻
     init_map: Dict[int, Tuple[str, int, float]] = {}
     init_proj: Dict[str, List[int]] = {}
+    init_order_batches: Dict[str, List[Tuple[int, str, float]]] = {}
     for mid, q in initial_solution.machine_queues.items():
         init_proj[mid] = []
         for b in q.batches:
             if b.u_id in initial_uids:
-                init_map[b.u_id] = (mid, len(init_proj[mid]), float(b.start_time if b.start_time is not None else 0.0))
+                st = float(b.start_time if b.start_time is not None else 0.0)
+                init_map[b.u_id] = (mid, len(init_proj[mid]), st)
                 init_proj[mid].append(b.u_id)
+                init_order_batches.setdefault(b.order_id, []).append((b.u_id, mid, st))
 
     # 2. 提取旧批次在最终解中的机台归属、同机排位投影与开工时刻
     final_map: Dict[int, Tuple[str, int, float]] = {}
     final_proj: Dict[str, List[int]] = {}
+    final_order_batches: Dict[str, List[Tuple[int, str, float]]] = {}
     for mid, q in final_solution.machine_queues.items():
         final_proj[mid] = []
         for b in q.batches:
+            st = float(b.start_time if b.start_time is not None else 0.0)
+            if b.order_id in init_order_batches:
+                final_order_batches.setdefault(b.order_id, []).append((b.u_id, mid, st))
             if b.u_id in initial_uids:
-                final_map[b.u_id] = (mid, len(final_proj[mid]), float(b.start_time if b.start_time is not None else 0.0))
+                final_map[b.u_id] = (mid, len(final_proj[mid]), st)
                 final_proj[mid].append(b.u_id)
 
     common_uids = set(init_map.keys()).intersection(final_map.keys())
-    if not common_uids:
-        return 0, 0, 0, 0.0, 0.0
-
     reassigned = 0
     moved = 0
     start_devs: List[float] = []
@@ -305,6 +309,30 @@ def compute_perturbation_metrics(
             # 仅在旧批次自身序列中比较相对排位，排除新插入批次导致的挤占位移
             if p_i_proj != p_f_proj:
                 moved += 1
+
+    # 对被全单重拆分而置换掉原始 u_id 的旧订单，按订单级追踪其迁移与工期偏移，防止重拆订单静默漏算
+    for oid, orig_list in init_order_batches.items():
+        missing_orig = [(u, m, s) for (u, m, s) in orig_list if u not in common_uids]
+        if not missing_orig:
+            continue
+        final_list = [
+            (u, m, s) for (u, m, s) in final_order_batches.get(oid, ()) if u not in common_uids
+        ]
+        orig_machines = {m for (_, m, _) in missing_orig}
+        ref_start = sum(s for (_, _, s) in missing_orig) / len(missing_orig)
+        if final_list:
+            for _, mf, sf in final_list:
+                moved += 1
+                if mf not in orig_machines:
+                    reassigned += 1
+                start_devs.append(abs(sf - ref_start))
+                delays.append(max(0.0, sf - ref_start))
+        else:
+            moved += len(missing_orig)
+            reassigned += len(missing_orig)
+
+    if not start_devs and not moved:
+        return 0, 0, 0, 0.0, 0.0
 
     # 3. 统计同机且均保留在该机台上的旧批次逆序对数
     inversions = 0
@@ -350,8 +378,15 @@ def compute_summary_statistics(
         q75, q25 = np.percentile(cmax_vals, [75, 25])
         iqr_cmax = float(q75 - q25)
         if len(cmax_vals) > 1:
+            from scipy import stats
             sem = std_cmax / math.sqrt(len(cmax_vals))
-            ci95 = (mean_cmax - 1.96 * sem, mean_cmax + 1.96 * sem)
+            if sem > 0.0:
+                ci_low, ci_high = stats.t.interval(
+                    0.95, df=len(cmax_vals) - 1, loc=mean_cmax, scale=sem
+                )
+                ci95 = (float(ci_low), float(ci_high))
+            else:
+                ci95 = (mean_cmax, mean_cmax)
         else:
             ci95 = (mean_cmax, mean_cmax)
     else:

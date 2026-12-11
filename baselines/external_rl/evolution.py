@@ -38,23 +38,30 @@ def teach_event(trainer,manager):
         population.append([random.random() if random.random()<max(c.ga_mutation,0.25) else -1.0
                            for _ in range(c.ga_genes)])
     best=None; calls=0; successful=0; scored=[]
-    for _ in range(c.ga_generations):
+    cached_elite=None
+    for gen in range(c.ga_generations):
         scored=[]
-        for genes in population:
+        for ind_idx,genes in enumerate(population):
+            if gen>0 and ind_idx==0 and cached_elite is not None and genes==cached_elite[1]:
+                scored.append(cached_elite)
+                continue
             trial=copy.deepcopy(manager)
             # Only run_next_event; never collect_dynamic_episode here.
             tape={'index':0,'genes':genes}
             runner=DynamicTwoAgentRunner(trial,trainer.hgnn,
                 TapeHead(trainer.manager_policy,tape),TapeHead(trainer.worker_policy,tape),
-                trainer.shared_critic,device=trainer.device,reward_mode=trainer.reward_mode,reward_scale=10.)
+                trainer.shared_critic,device=trainer.device,reward_mode=trainer.reward_mode,
+                reward_scale=trainer.reward_scale,template_mode=trainer.template_mode)
             with torch.no_grad(): d=runner.run_next_event(deterministic=True)
             calls+=1
             fitness=float(d.reward) if d.committed else -float('inf')
-            scored.append((fitness,genes,d))
+            entry=(fitness,genes,d)
+            scored.append(entry)
             if d.committed:
                 successful+=1
-                if best is None or fitness>best[0]: best=(fitness,genes,d)
+                if best is None or fitness>best[0]: best=entry
         scored.sort(key=lambda x:x[0],reverse=True)
+        cached_elite=scored[0] if scored and scored[0][0]>-float('inf') else None
         elites=[x[1] for x in scored[:max(1,c.ga_population//2)]]
         population=[list(elites[0])]
         while len(population)<c.ga_population:
